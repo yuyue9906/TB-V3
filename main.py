@@ -13,6 +13,7 @@
 import sys
 import os
 import time
+import threading
 import yaml
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                                QHBoxLayout, QPushButton, QTextEdit, QLabel, QProgressBar, QDateEdit, 
@@ -28,6 +29,8 @@ from gui.software_change_worker import SoftwareChangeWorker
 from playwright.sync_api import sync_playwright
 from utils.logger import setup_logger, LogSignal, GuiLogHandler
 from gui.update_dialog import UpdateCheckWorker, UpdateDialog
+from utils.backend_client import get_backend_client
+from utils.telemetry import classify_activity_step, safe_project_ref
 import logging
 
 # 初始化日志配置
@@ -464,6 +467,9 @@ class MainWindow(QMainWindow):
         self.upload_workers = []
         self.software_change_worker = None
         self.login_worker = None
+        self._telemetry = get_backend_client()
+        self._telemetry_operations = {}
+        self._login_terminal = False
         
         self.setup_ui()
         self._sync_login_state_with_auth()
@@ -472,6 +478,52 @@ class MainWindow(QMainWindow):
         # 延迟 3 秒检测升级（不阻塞启动）
         self._update_checker = None
         QTimer.singleShot(3000, self._check_for_update)
+
+    def _report_event(self, event_type, feature, action, status="succeeded", **kwargs):
+        """Best-effort structured telemetry; it must never affect GUI behavior."""
+        try:
+            return self._telemetry.report_event(
+                event_type, feature, action, status, **kwargs
+            )
+        except Exception:
+            return None
+
+    def _report_error(self, error, feature, action, error_code, **kwargs):
+        try:
+            return self._telemetry.report_error(
+                error, feature, action, error_code=error_code, **kwargs
+            )
+        except Exception:
+            return None
+
+    def _operation_started(self, key, event_type, feature, action, **kwargs):
+        self._telemetry_operations[key] = time.monotonic()
+        self._report_event(event_type, feature, action, "started", **kwargs)
+
+    def _operation_finished(self, key, event_type, feature, action, status, **kwargs):
+        started = self._telemetry_operations.pop(key, None)
+        if started is not None:
+            kwargs["duration_ms"] = max(0, int((time.monotonic() - started) * 1000))
+        self._report_event(event_type, feature, action, status, **kwargs)
+
+    def record_pending_operations_cancelled(self):
+        """Close any operation left active when the application exits."""
+        event_map = {
+            "download": ("download_cancelled", "download", "automatic_download"),
+            "software_change": (
+                "software_change_cancelled",
+                "software_change",
+                "create_change_tasks",
+            ),
+            "login": ("login_cancelled", "authentication", "login"),
+        }
+        for key in list(self._telemetry_operations):
+            if key.startswith("upload:"):
+                mapping = ("upload_cancelled", "upload", "automatic_upload")
+            else:
+                mapping = event_map.get(key)
+            if mapping:
+                self._operation_finished(key, *mapping, "cancelled")
 
     def _get_storage_state_path(self):
         from config.settings import settings
@@ -739,8 +791,13 @@ class MainWindow(QMainWindow):
         self.btn_nav_upload.setChecked(index == 1)
         self.btn_nav_software_change.setChecked(index == 2)
         mode_names = ["下载模式", "上传模式", "软件变更流程"]
+        feature_names = ["download", "upload", "software_change"]
         mode_name = mode_names[index] if 0 <= index < len(mode_names) else "未知模式"
         logger.info(f"🔄 已切换至 {mode_name}")
+        feature_name = feature_names[index] if 0 <= index < len(feature_names) else "unknown"
+        self._report_event(
+            "feature_opened", feature_name, "open_view", "succeeded"
+        )
 
     def setup_download_ui(self, parent_widget):
         layout = QVBoxLayout(parent_widget)
@@ -1074,21 +1131,9 @@ class MainWindow(QMainWindow):
     def _save_path_to_config(self, path):
         """将选择的路径保存到配置文件中"""
         try:
-            import yaml
-            config_path = os.path.join("config", "config.yaml")
-            if os.path.exists(config_path):
-                with open(config_path, "r", encoding="utf-8") as f:
-                    config_data = yaml.safe_load(f) or {}
-            else:
-                config_data = {}
+            from config.settings import settings
 
-            if 'paths' not in config_data:
-                config_data['paths'] = {}
-            
-            config_data['paths']['download_dir'] = path
-
-            with open(config_path, "w", encoding="utf-8") as f:
-                yaml.dump(config_data, f, allow_unicode=True, default_flow_style=False)
+            settings.set('paths.download_dir', path)
             logger.info(f"✅ 配置已更新 (路径: {path})")
         except Exception as e:
             logger.error(f"❌ 配置保存失败: {e}")
@@ -1122,9 +1167,21 @@ class MainWindow(QMainWindow):
         
         target_date = self.date_picker.date().toPython()
         self.worker = AutoWorker(target_date=target_date, save_path=save_path)
+        self._operation_started(
+            "download",
+            "download_started",
+            "download",
+            "automatic_download",
+            metadata={"target_date": target_date.isoformat()},
+        )
         
         # 连接信号槽 (去掉了 log_signal，因为已经通过全局 logger 同步)
         self.worker.status_signal.connect(self.status_label.setText)
+        self.worker.status_signal.connect(
+            lambda message, w=self.worker: self.on_worker_step(
+                w, "download", message
+            )
+        )
         # 注意：这里需要指明连接到接受参数的槽函数
         self.worker.finished_signal.connect(self.on_task_finished)
         self.worker.error_signal.connect(self.on_task_error)
@@ -1155,6 +1212,7 @@ class MainWindow(QMainWindow):
             except Exception:
                 continue
 
+        worker = None
         try:
             logger.info(f"🚀 初始化上传自动化任务... (工时: {actual_hours}, 审核人: {reviewer_name})")
 
@@ -1163,10 +1221,33 @@ class MainWindow(QMainWindow):
                 actual_hours=actual_hours,
                 reviewer_name=reviewer_name,
             )
+            worker._telemetry_key = f"upload:{id(worker)}"
+            worker._telemetry_terminal = False
+            worker._telemetry_item_count = len(items)
+            self._operation_started(
+                worker._telemetry_key,
+                "upload_started",
+                "upload",
+                "automatic_upload",
+                metadata={"item_count": len(items)},
+            )
             self.upload_workers.append(worker)
             worker.status_signal.connect(self.update_status)
+            worker.status_signal.connect(
+                lambda message, w=worker: self.on_worker_step(w, "upload", message)
+            )
             worker.progress_signal.connect(self.upload_widget.update_progress)
+            worker.progress_signal.connect(
+                lambda current, total, w=worker: self.on_upload_progress(
+                    w, current, total
+                )
+            )
             worker.item_status_signal.connect(self.upload_widget.update_item_status)
+            worker.item_status_signal.connect(
+                lambda path, status, error, w=worker: self.on_upload_item_status(
+                    w, path, status, error
+                )
+            )
             worker.ui_release_signal.connect(lambda w=worker: self.on_upload_ui_released(w))
             worker.finished_signal.connect(lambda w=worker: self.on_upload_worker_finished(w))
             worker.error_signal.connect(lambda msg, w=worker: self.on_upload_worker_error(w, msg))
@@ -1174,6 +1255,28 @@ class MainWindow(QMainWindow):
             worker.start()
         except Exception as e:
             logger.error(f"❌ 上传任务初始化失败: {e}")
+            if worker is not None and getattr(worker, "_telemetry_key", None):
+                worker._telemetry_terminal = True
+                self._operation_finished(
+                    worker._telemetry_key,
+                    "upload_failed",
+                    "upload",
+                    "automatic_upload",
+                    "failed",
+                    metadata={"item_count": getattr(worker, "_telemetry_item_count", 0)},
+                )
+                try:
+                    if worker in self.upload_workers:
+                        self.upload_workers.remove(worker)
+                except Exception:
+                    pass
+            else:
+                self._report_event(
+                    "upload_failed", "upload", "automatic_upload", "failed"
+                )
+            self._report_error(
+                e, "upload", "initialize", "UPLOAD_INITIALIZATION_FAILED"
+            )
             self.update_status("发生错误，已停止")
             self.upload_widget.btn_upload.setEnabled(True)
 
@@ -1182,10 +1285,27 @@ class MainWindow(QMainWindow):
             worker.ui_released = True
         except Exception:
             pass
+        self._report_event(
+            "upload_manual_review_started",
+            "upload",
+            "manual_review",
+            "in_progress",
+            metadata={"item_count": getattr(worker, "_telemetry_item_count", 0)},
+        )
         self.upload_widget.upload_finished()
         self.update_status("等待人工校验（可继续上传）")
 
     def on_upload_worker_finished(self, worker):
+        if not getattr(worker, "_telemetry_terminal", False):
+            worker._telemetry_terminal = True
+            self._operation_finished(
+                getattr(worker, "_telemetry_key", f"upload:{id(worker)}"),
+                "upload_succeeded",
+                "upload",
+                "automatic_upload",
+                "succeeded",
+                metadata={"item_count": getattr(worker, "_telemetry_item_count", 0)},
+            )
         try:
             if worker in self.upload_workers:
                 self.upload_workers.remove(worker)
@@ -1203,6 +1323,19 @@ class MainWindow(QMainWindow):
 
     def on_upload_worker_error(self, worker, err_msg):
         logger.error(f"❌ 上传过程发生错误: {err_msg}")
+        if not getattr(worker, "_telemetry_terminal", False):
+            worker._telemetry_terminal = True
+            self._operation_finished(
+                getattr(worker, "_telemetry_key", f"upload:{id(worker)}"),
+                "upload_failed",
+                "upload",
+                "automatic_upload",
+                "failed",
+                metadata={"item_count": getattr(worker, "_telemetry_item_count", 0)},
+            )
+        self._report_error(
+            err_msg, "upload", "automatic_upload", "UPLOAD_FAILED"
+        )
 
         try:
             if worker in self.upload_workers:
@@ -1218,6 +1351,59 @@ class MainWindow(QMainWindow):
 
         if not any((w and w.isRunning()) for w in self.upload_workers):
             self.update_status("发生错误，已停止")
+
+    def on_upload_item_status(self, worker, item_path, status, error_msg=""):
+        status_map = {
+            "uploading": ("upload_item_started", "started"),
+            "success": ("upload_item_succeeded", "succeeded"),
+            "failed": ("upload_item_failed", "failed"),
+        }
+        event_type, normalized = status_map.get(
+            status, ("upload_item_status_changed", "in_progress")
+        )
+        self._report_event(
+            event_type,
+            "upload",
+            "process_item",
+            normalized,
+            project_ref=item_path,
+        )
+        if error_msg:
+            self._report_error(
+                error_msg,
+                "upload",
+                "process_item",
+                "UPLOAD_ITEM_FAILED",
+                metadata={"project_ref": safe_project_ref(item_path)},
+            )
+
+    def on_upload_progress(self, worker, current, total):
+        # Progress is numeric only; UI/log text and file content are not uploaded.
+        previous = getattr(worker, "_telemetry_last_progress", None)
+        marker = (int(current), int(total))
+        if previous == marker:
+            return
+        worker._telemetry_last_progress = marker
+        self._report_event(
+            "upload_progress",
+            "upload",
+            "automatic_upload",
+            "in_progress",
+            metadata={"current_step": marker[0], "total_steps": marker[1]},
+        )
+
+    def on_worker_step(self, worker, feature, message):
+        step = classify_activity_step(feature, message)
+        if getattr(worker, "_telemetry_last_step", None) == step:
+            return
+        worker._telemetry_last_step = step
+        self._report_event(
+            f"{feature}_step",
+            feature,
+            step,
+            "in_progress",
+            metadata={"step": step},
+        )
 
     def run_software_change_flow(
         self,
@@ -1260,24 +1446,109 @@ class MainWindow(QMainWindow):
             project_engineer_name=project_engineer,
             firmware_compiler_name=firmware_compiler,
         )
+        self._operation_started(
+            "software_change",
+            "software_change_started",
+            "software_change",
+            "create_change_tasks",
+            project_ref=project_number,
+        )
+        self.software_change_worker._telemetry_project_ref = project_number
         self.software_change_worker.status_signal.connect(self.update_status)
+        self.software_change_worker.status_signal.connect(
+            lambda message, w=self.software_change_worker: self.on_worker_step(
+                w, "software_change", message
+            )
+        )
         self.software_change_worker.finished_signal.connect(self.on_software_change_finished)
         self.software_change_worker.error_signal.connect(self.on_software_change_error)
         self.software_change_worker.start()
 
     def on_software_change_finished(self):
+        project_ref = getattr(
+            self.software_change_worker, "_telemetry_project_ref", ""
+        )
+        self._operation_finished(
+            "software_change",
+            "software_change_succeeded",
+            "software_change",
+            "create_change_tasks",
+            "succeeded",
+            project_ref=project_ref,
+        )
         self.software_change_widget.automation_finished()
         self.btn_login.setEnabled(True)
         self.update_status("就绪")
         logger.info("✅ 软件变更流程结束")
 
     def on_software_change_error(self, err_msg):
+        project_ref = getattr(
+            self.software_change_worker, "_telemetry_project_ref", ""
+        )
+        self._operation_finished(
+            "software_change",
+            "software_change_failed",
+            "software_change",
+            "create_change_tasks",
+            "failed",
+            project_ref=project_ref,
+        )
+        self._report_error(
+            err_msg,
+            "software_change",
+            "create_change_tasks",
+            "SOFTWARE_CHANGE_FAILED",
+            metadata={"project_ref": safe_project_ref(project_ref)},
+        )
         self.software_change_widget.automation_finished()
         self.btn_login.setEnabled(True)
         self.update_status("软件变更流程出错")
         logger.error(f"❌ 软件变更流程发生错误: {err_msg}")
 
     def on_task_finished(self, task_stats=None):
+        stats = task_stats or []
+        counts = {"succeeded": 0, "failed": 0, "skipped": 0, "cancelled": 0}
+        for stat in stats:
+            raw_status = str(stat.get("status", "")).strip()
+            if raw_status in {"成功", "success", "succeeded"}:
+                normalized = "succeeded"
+            elif raw_status in {"跳过", "skipped"}:
+                normalized = "skipped"
+            elif raw_status in {"取消", "cancelled", "canceled"}:
+                normalized = "cancelled"
+            else:
+                normalized = "failed"
+            counts[normalized] += 1
+            project_value = stat.get("version") or stat.get("folder") or ""
+            self._report_event(
+                f"download_item_{normalized}",
+                "download",
+                "process_project",
+                normalized,
+                project_ref=project_value,
+            )
+            if normalized == "failed" and stat.get("error"):
+                self._report_error(
+                    stat.get("error"),
+                    "download",
+                    "process_project",
+                    "DOWNLOAD_ITEM_FAILED",
+                    metadata={"project_ref": safe_project_ref(project_value)},
+                )
+        if counts["failed"] == 0:
+            completion_status = "succeeded"
+        elif counts["succeeded"] or counts["skipped"]:
+            completion_status = "partial"
+        else:
+            completion_status = "failed"
+        self._operation_finished(
+            "download",
+            "download_completed",
+            "download",
+            "automatic_download",
+            completion_status,
+            metadata={"total": len(stats), **counts},
+        )
         self.btn_start.setEnabled(True)
         self.btn_login.setEnabled(True)
         self.status_label.setText("任务完成")
@@ -1289,6 +1560,16 @@ class MainWindow(QMainWindow):
             dialog.exec()
 
     def on_task_error(self, err_msg):
+        self._operation_finished(
+            "download",
+            "download_failed",
+            "download",
+            "automatic_download",
+            "failed",
+        )
+        self._report_error(
+            err_msg, "download", "automatic_download", "DOWNLOAD_FAILED"
+        )
         self.btn_start.setEnabled(True)
         self.btn_login.setEnabled(True)
         self.status_label.setText("任务出错")
@@ -1308,8 +1589,15 @@ class MainWindow(QMainWindow):
             )
             
             if reply == QMessageBox.Yes:
+                self._report_event(
+                    "logout", "authentication", "logout", "succeeded"
+                )
                 # 清空配置中的用户名
                 settings.set('user.name', None)
+                try:
+                    self._telemetry.switch_user("unknown", restart_session=False)
+                except Exception:
+                    pass
                 
                 # 删除本地的 cookie 文件
                 auth_path = self._get_storage_state_path()
@@ -1332,6 +1620,10 @@ class MainWindow(QMainWindow):
             return
             
         logger.info("🚀 正在启动登录模式...")
+        self._login_terminal = False
+        self._operation_started(
+            "login", "login_started", "authentication", "login"
+        )
         self.update_status("正在启动登录模式...")
         self.btn_login.setEnabled(False)
         
@@ -1350,17 +1642,47 @@ class MainWindow(QMainWindow):
         from config.settings import settings
         if username == "__LOGGED_IN__":
             settings.set('user.name', "已登录")
-            logger.info("✅ 登录成功（未获取到用户名）")
         else:
             settings.set('user.name', username)
+        resolved_username = settings.get('user.name', "unknown") or "unknown"
+        try:
+            self._telemetry.switch_user(resolved_username, restart_session=True)
+        except Exception:
+            pass
+        if username == "__LOGGED_IN__":
+            logger.info("✅ 登录成功（未获取到用户名）")
+        else:
             logger.info(f"✅ 成功抓取到用户名: {username}")
+        self._login_terminal = True
+        self._operation_finished(
+            "login",
+            "login_succeeded",
+            "authentication",
+            "login",
+            "succeeded",
+        )
         self.update_login_status()
 
     def on_login_error(self, err_msg):
+        self._login_terminal = True
+        self._operation_finished(
+            "login", "login_failed", "authentication", "login", "failed"
+        )
+        self._report_error(
+            err_msg, "authentication", "login", "LOGIN_FAILED"
+        )
         logger.error(f"❌ 登录模式发生错误: {err_msg}")
         self.update_status("登录模式发生错误")
 
     def on_login_finished(self):
+        if not self._login_terminal and "login" in self._telemetry_operations:
+            self._operation_finished(
+                "login",
+                "login_cancelled",
+                "authentication",
+                "login",
+                "cancelled",
+            )
         self.btn_login.setEnabled(True)
         self.update_status("就绪")
         logger.info("✅ 登录流程结束")
@@ -1370,12 +1692,49 @@ if __name__ == "__main__":
     window = MainWindow()
     window.show()
 
-    # 初始化后台服务器客户端（启动异步日志上报线程）
-    from utils.backend_client import get_backend_client
+    # Start the persistent telemetry session after login state reconciliation.
     _backend = get_backend_client()
+    _backend.start()
+
+    _original_excepthook = sys.excepthook
+
+    def _report_unhandled_exception(exc_type, exc_value, exc_tb):
+        if not issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
+            try:
+                _backend.report_error(
+                    exc_value,
+                    "app",
+                    "unhandled_exception",
+                    error_code="UNHANDLED_EXCEPTION",
+                )
+            except Exception:
+                pass
+        _original_excepthook(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = _report_unhandled_exception
+
+    if hasattr(threading, "excepthook"):
+        _original_threading_excepthook = threading.excepthook
+
+        def _report_unhandled_thread_exception(args):
+            if not issubclass(args.exc_type, (KeyboardInterrupt, SystemExit)):
+                try:
+                    _backend.report_error(
+                        args.exc_value,
+                        "app",
+                        "background_thread",
+                        error_code="UNHANDLED_THREAD_EXCEPTION",
+                        metadata={"thread_name": getattr(args.thread, "name", "")},
+                    )
+                except Exception:
+                    pass
+            _original_threading_excepthook(args)
+
+        threading.excepthook = _report_unhandled_thread_exception
+
     logger.info("应用启动完成")
 
     exit_code = app.exec()
-    # 优雅关闭：等待日志队列发送完毕
-    _backend.shutdown()
+    window.record_pending_operations_cancelled()
+    _backend.shutdown(reason="normal_exit")
     sys.exit(exit_code)

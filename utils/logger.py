@@ -15,6 +15,8 @@ class GuiLogHandler(logging.Handler):
         self.log_signal = log_signal
 
     def emit(self, record):
+        if record.name.startswith("TB_Auto.telemetry"):
+            return
         msg = self.format(record)
         self.log_signal.message_received.emit(msg)
 
@@ -31,7 +33,7 @@ class ServerLogHandler(logging.Handler):
     def emit(self, record):
         # 忽略 BackendClient 自身产生的日志，避免无限递归
         msg = self.format(record)
-        if '[BackendClient]' in msg:
+        if '[BackendClient]' in msg or '[Telemetry]' in msg:
             return
         try:
             from utils.backend_client import get_backend_client

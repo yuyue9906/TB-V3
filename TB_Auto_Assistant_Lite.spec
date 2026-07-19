@@ -2,8 +2,8 @@
 from PyInstaller.utils.hooks import collect_data_files
 from PyInstaller.utils.hooks import collect_submodules
 
-datas = [('config\\\\config.yaml', 'config')]
-hiddenimports = ['fitz', 'onnxruntime', 'xlrd', 'win32com', 'win32com.client', 'pythoncom', 'pywintypes', 'PIL', 'PIL.Image', 'PIL.ImageGrab']
+datas = [('config\\\\config.example.yaml', 'config')]
+hiddenimports = ['fitz', 'onnxruntime', 'xlrd', 'win32com', 'win32com.client', 'pythoncom', 'pywintypes', 'win32crypt', 'PIL', 'PIL.Image', 'PIL.ImageGrab']
 datas += collect_data_files('playwright')
 datas += collect_data_files('rapidocr_onnxruntime')
 datas += collect_data_files('pypinyin')

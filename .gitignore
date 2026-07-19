@@ -7,6 +7,7 @@ __pycache__/
 **/auth.json
 config/config.yaml
 data/logs/
+data/telemetry/
 *.log
 *.db
 *.sqlite
@@ -34,4 +35,3 @@ TestResults/
 *.suo
 .DS_Store
 Thumbs.db
-

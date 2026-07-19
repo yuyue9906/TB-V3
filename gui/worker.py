@@ -37,11 +37,9 @@ class AutoWorker(QThread):
         self.logger = logging.getLogger("TB_Auto")
 
     def _load_config(self):
-        config_path = os.path.join("config", "config.yaml")
-        if not os.path.exists(config_path):
-            return {}
-        with open(config_path, "r", encoding="utf-8") as f:
-            return yaml.safe_load(f)
+        from config.settings import settings
+
+        return settings.config or {}
 
     def log_and_emit(self, message, level="info"):
         """辅助方法：同步到终端和信号槽"""
@@ -68,7 +66,11 @@ class AutoWorker(QThread):
             playwright = sync_playwright().start()
             
             # 1. 状态管理：尝试加载 Cookie
-            auth_path = self.config.get('paths', {}).get('storage_state', "data/auth.json")
+            from config.settings import settings
+
+            auth_path = settings.resolve_path(
+                self.config.get('paths', {}).get('storage_state', "data/auth.json")
+            )
 
             if os.path.exists(auth_path):
                 self.logger.info(f"📖 加载登录状态: {auth_path}")

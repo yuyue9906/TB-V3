@@ -1,11 +1,34 @@
 app:
   version: TBTool_V3.01-000
+
 paths:
-  download_dir: D:\project\今日任务
+  download_dir: ""
+  storage_state: data/auth.json
+
 server:
+  # Replace this after the backend deployment port has been confirmed.
   url: http://127.0.0.1:5000
+
+telemetry:
+  # Privacy-safe default: obtain user consent before changing this to true.
+  # Enrollment token only. The server-issued installation token is DPAPI-protected.
+  enabled: false
+  consent_version: ""
+  consent_recorded_at: ""
+  token_env: TB_TELEMETRY_TOKEN
+  heartbeat_seconds: 45
+  batch_size: 50
+  max_pending: 5000
+  timeout_seconds: 8
+  legacy_log_upload: false
+  state_dir: data/telemetry
+
 software_change:
-  firmware_compiler: 请填写固件编译人员姓名
-  project_engineer: 请填写项目工程师姓名
+  firmware_compiler: ""
+  project_engineer: ""
+
+upload:
+  reviewer_name: ""
+
 user:
-  name: 请填写当前用户姓名
+  name: null

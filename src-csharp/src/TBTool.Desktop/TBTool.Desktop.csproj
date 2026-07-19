@@ -1,9 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><OutputType>WinExe</OutputType><UseWPF>true</UseWPF><RootNamespace>TBTool.Desktop</RootNamespace><AssemblyName>TBTool.Desktop</AssemblyName><ApplicationManifest>app.manifest</ApplicationManifest></PropertyGroup>
-  <ItemGroup>
-    <ProjectReference Include="..\TBTool.Application\TBTool.Application.csproj" />
-    <ProjectReference Include="..\TBTool.Automation\TBTool.Automation.csproj" />
-    <ProjectReference Include="..\TBTool.Infrastructure\TBTool.Infrastructure.csproj" />
-    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.9" />
-  </ItemGroup>
-</Project>

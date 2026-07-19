@@ -6,8 +6,8 @@ $pipIndexUrl = "https://pypi.tuna.tsinghua.edu.cn/simple"
 $pipTrustedHost = "pypi.tuna.tsinghua.edu.cn"
 $playwrightDownloadHost = "https://npmmirror.com/mirrors/playwright"
 $app_version = "TBTool_V3.01-000"
-if (Test-Path "config\config.yaml") {
-    $cfg_raw = Get-Content "config\config.yaml" -Raw -Encoding UTF8
+if (Test-Path "config\config.example.yaml") {
+    $cfg_raw = Get-Content "config\config.example.yaml" -Raw -Encoding UTF8
     if ($cfg_raw -match "(?m)^\s*version\s*:\s*(.+)$") {
         $app_version = $Matches[1].Trim()
     }
@@ -81,10 +81,11 @@ $pyinstaller_args = @(
     "--hidden-import", "win32com.client",
     "--hidden-import", "pythoncom",
     "--hidden-import", "pywintypes",
+    "--hidden-import", "win32crypt",
     "--hidden-import", "PIL",
     "--hidden-import", "PIL.Image",
     "--hidden-import", "PIL.ImageGrab",
-    "--add-data", "config\\config.yaml;config",
+    "--add-data", "config\\config.example.yaml;config",
     "--clean",
     "main.py"
 )
@@ -98,7 +99,7 @@ $config_path = "$dist_path\config"
 if (!(Test-Path $config_path)) {
     New-Item -ItemType Directory -Path $config_path | Out-Null
 }
-Copy-Item -Path "config\config.yaml" -Destination "$config_path\" -Force
+Copy-Item -Path "config\config.example.yaml" -Destination "$config_path\" -Force
 
 $browsers_path = "$dist_path\_internal\playwright\driver\package\.local-browsers"
 if (!(Test-Path $browsers_path)) {

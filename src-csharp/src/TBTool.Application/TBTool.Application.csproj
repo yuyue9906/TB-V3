@@ -1,4 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><RootNamespace>TBTool.Application</RootNamespace><AssemblyName>TBTool.Application</AssemblyName></PropertyGroup>
-  <ItemGroup><ProjectReference Include="..\TBTool.Domain\TBTool.Domain.csproj" /><ProjectReference Include="..\TBTool.Shared\TBTool.Shared.csproj" /></ItemGroup>
-</Project>

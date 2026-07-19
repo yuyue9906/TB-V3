@@ -34,11 +34,9 @@ class UploadWorker(QThread):
         self.status_signal.emit(message)
 
     def _load_config(self):
-        config_path = os.path.join("config", "config.yaml")
-        if not os.path.exists(config_path):
-            return {}
-        with open(config_path, "r", encoding="utf-8") as f:
-            return yaml.safe_load(f)
+        from config.settings import settings
+
+        return settings.config or {}
 
     def run(self):
         self._log_with_time("🚀 上传线程启动...")
@@ -47,7 +45,11 @@ class UploadWorker(QThread):
         browser = None
         try:
             playwright = sync_playwright().start()
-            auth_path = self.config.get('paths', {}).get('storage_state', "data/auth.json")
+            from config.settings import settings
+
+            auth_path = settings.resolve_path(
+                self.config.get('paths', {}).get('storage_state', "data/auth.json")
+            )
 
             if os.path.exists(auth_path):
                 browser = playwright.chromium.launch(headless=False)

@@ -40,11 +40,9 @@ class SoftwareChangeWorker(QThread):
         self.config = self._load_config()
 
     def _load_config(self):
-        config_path = os.path.join("config", "config.yaml")
-        if not os.path.exists(config_path):
-            return {}
-        with open(config_path, "r", encoding="utf-8") as f:
-            return yaml.safe_load(f) or {}
+        from config.settings import settings
+
+        return settings.config or {}
 
     def _log(self, message):
         self.logger.info(message)
@@ -2344,7 +2342,11 @@ class SoftwareChangeWorker(QThread):
         browser = None
         context = None
         try:
-            auth_path = self.config.get("paths", {}).get("storage_state", "data/auth.json")
+            from config.settings import settings
+
+            auth_path = settings.resolve_path(
+                self.config.get("paths", {}).get("storage_state", "data/auth.json")
+            )
             if not os.path.exists(auth_path):
                 self.error_signal.emit("未找到登录凭证，请先在右上角完成登录")
                 return
