@@ -1,0 +1,3 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><RootNamespace>TBTool.Shared</RootNamespace><AssemblyName>TBTool.Shared</AssemblyName></PropertyGroup>
+</Project>

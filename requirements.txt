@@ -1,0 +1,9 @@
+playwright
+pyside6
+pyyaml
+PyMuPDF
+rapidocr_onnxruntime
+pypinyin
+xlrd
+pywin32
+openpyxl

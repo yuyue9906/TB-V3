@@ -1,0 +1,416 @@
+﻿"""
+文件功能概述：软件升级检测与更新弹窗
+详细简介：
+提供后台升级检测线程、下载线程、以及升级提醒弹窗。
+升级流程：启动后异步检测 -> 发现新版本弹窗提醒 -> 用户点击更新 -> 显示下载进度
+      -> 自动覆盖安装 -> 自动重启到新版本。
+作者：余越
+开发日期：2026-04-11
+"""
+
+import os
+import sys
+import logging
+import tempfile
+import zipfile
+import subprocess
+
+from PySide6.QtWidgets import (
+    QDialog,
+    QVBoxLayout,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QProgressBar,
+    QSizePolicy,
+    QApplication,
+)
+from PySide6.QtCore import Qt, QThread, Signal, QTimer
+from PySide6.QtGui import QFont
+
+logger = logging.getLogger("TB_Auto")
+
+
+class UpdateCheckWorker(QThread):
+    """后台检测升级的线程"""
+
+    update_available = Signal(dict)
+    no_update = Signal()
+    check_failed = Signal(str)
+
+    def run(self):
+        try:
+            from utils.backend_client import get_backend_client
+
+            result = get_backend_client().check_update()
+            if result:
+                self.update_available.emit(result)
+            else:
+                self.no_update.emit()
+        except Exception as e:
+            self.check_failed.emit(str(e))
+
+
+class DownloadWorker(QThread):
+    """后台下载升级包的线程"""
+
+    progress = Signal(int, int)
+    download_finished = Signal(str)
+    download_failed = Signal(str)
+
+    def __init__(self, url, save_dir=None, parent=None):
+        super().__init__(parent)
+        self.url = url
+        self.save_dir = save_dir or os.path.join(
+            os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.getcwd(),
+            "data",
+            "update",
+        )
+
+    def run(self):
+        import urllib.request
+        from urllib.parse import urlparse, unquote
+
+        try:
+            os.makedirs(self.save_dir, exist_ok=True)
+
+            path = urlparse(self.url).path
+            filename = unquote(os.path.basename(path)) or "update_package.zip"
+            save_path = os.path.join(self.save_dir, filename)
+
+            req = urllib.request.Request(self.url)
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                total = int(resp.headers.get("Content-Length", 0))
+                downloaded = 0
+                chunk_size = 65536
+
+                with open(save_path, "wb") as f:
+                    while True:
+                        chunk = resp.read(chunk_size)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        self.progress.emit(downloaded, total)
+
+            self.download_finished.emit(save_path)
+        except Exception as e:
+            self.download_failed.emit(str(e))
+
+
+class UpdateDialog(QDialog):
+    """升级提醒弹窗：下载、安装、自动重启。"""
+
+    def __init__(self, update_info: dict, parent=None):
+        super().__init__(parent)
+        self.update_info = update_info
+        self.download_worker = None
+        self._downloaded_path = None
+
+        self.setWindowTitle("发现新版本")
+        self.setFixedSize(460, 380)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
+        self.setModal(False)
+        self._setup_ui()
+
+    def _setup_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(25, 20, 25, 20)
+        layout.setSpacing(12)
+
+        header = QHBoxLayout()
+        icon_label = QLabel("🚀")
+        icon_label.setFont(QFont("Segoe UI Emoji", 28))
+        header.addWidget(icon_label)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        title_label = QLabel("发现新版本")
+        title_label.setFont(QFont("Microsoft YaHei", 16, QFont.Bold))
+        title_col.addWidget(title_label)
+
+        ver = self.update_info.get("version", "")
+        created = self.update_info.get("created_at", "")
+        sub_text = f"<span style='color:#0d6efd; font-weight:bold;'>{ver}</span>"
+        if created:
+            sub_text += f"  <span style='color:#999; font-size:12px;'>发布于 {created}</span>"
+        sub_label = QLabel(sub_text)
+        sub_label.setTextFormat(Qt.RichText)
+        title_col.addWidget(sub_label)
+
+        header.addLayout(title_col)
+        header.addStretch()
+        layout.addLayout(header)
+
+        line = QLabel()
+        line.setFixedHeight(1)
+        line.setStyleSheet("background-color: #e5e7eb;")
+        layout.addWidget(line)
+
+        notes_title = QLabel("📋 更新说明")
+        notes_title.setFont(QFont("Microsoft YaHei", 11, QFont.Bold))
+        notes_title.setStyleSheet("color: #374151;")
+        layout.addWidget(notes_title)
+
+        notes = self.update_info.get("release_notes", "暂无说明")
+        notes_label = QLabel(notes)
+        notes_label.setWordWrap(True)
+        notes_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        notes_label.setStyleSheet(
+            """
+            QLabel {
+                background-color: #f9fafb;
+                border: 1px solid #e5e7eb;
+                border-radius: 6px;
+                padding: 10px 12px;
+                color: #4b5563;
+                font-size: 13px;
+                line-height: 1.6;
+            }
+            """
+        )
+        layout.addWidget(notes_label, stretch=1)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFixedHeight(18)
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.setFormat("%v%")
+        self.progress_bar.setStyleSheet(
+            """
+            QProgressBar {
+                border: 1px solid #d1d5db;
+                border-radius: 9px;
+                background-color: #f3f4f6;
+                text-align: center;
+                font-size: 11px;
+                color: #374151;
+            }
+            QProgressBar::chunk {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+                    stop:0 #3b82f6, stop:1 #2563eb);
+                border-radius: 9px;
+            }
+            """
+        )
+        self.progress_bar.hide()
+        layout.addWidget(self.progress_bar)
+
+        self.progress_text = QLabel("")
+        self.progress_text.setStyleSheet("color: #6b7280; font-size: 12px;")
+        self.progress_text.setAlignment(Qt.AlignCenter)
+        self.progress_text.hide()
+        layout.addWidget(self.progress_text)
+
+        btn_layout = QHBoxLayout()
+        btn_layout.setSpacing(12)
+
+        self.btn_skip = QPushButton("暂不更新")
+        self.btn_skip.setFixedSize(110, 36)
+        self.btn_skip.setCursor(Qt.PointingHandCursor)
+        self.btn_skip.setStyleSheet(
+            """
+            QPushButton {
+                background-color: #f3f4f6;
+                border: 1px solid #d1d5db;
+                border-radius: 6px;
+                color: #4b5563;
+                font-size: 13px;
+                font-weight: bold;
+            }
+            QPushButton:hover { background-color: #e5e7eb; }
+            """
+        )
+        self.btn_skip.clicked.connect(self.reject)
+
+        self.btn_update = QPushButton("⬇️ 立即更新")
+        self.btn_update.setFixedSize(140, 36)
+        self.btn_update.setCursor(Qt.PointingHandCursor)
+        self.btn_update.setStyleSheet(
+            """
+            QPushButton {
+                background-color: #2563eb;
+                border: none;
+                border-radius: 6px;
+                color: white;
+                font-size: 13px;
+                font-weight: bold;
+            }
+            QPushButton:hover { background-color: #1d4ed8; }
+            QPushButton:pressed { background-color: #1e40af; }
+            QPushButton:disabled {
+                background-color: #93c5fd;
+                color: #dbeafe;
+            }
+            """
+        )
+        self.btn_update.clicked.connect(self._start_download)
+
+        self.btn_open_folder = QPushButton("📂 打开下载目录")
+        self.btn_open_folder.setFixedSize(140, 36)
+        self.btn_open_folder.setCursor(Qt.PointingHandCursor)
+        self.btn_open_folder.setStyleSheet(
+            """
+            QPushButton {
+                background-color: #059669;
+                border: none;
+                border-radius: 6px;
+                color: white;
+                font-size: 13px;
+                font-weight: bold;
+            }
+            QPushButton:hover { background-color: #047857; }
+            """
+        )
+        self.btn_open_folder.clicked.connect(self._open_download_folder)
+        self.btn_open_folder.hide()
+
+        btn_layout.addStretch()
+        btn_layout.addWidget(self.btn_skip)
+        btn_layout.addWidget(self.btn_update)
+        btn_layout.addWidget(self.btn_open_folder)
+        layout.addLayout(btn_layout)
+
+        self.setStyleSheet("UpdateDialog { background-color: #ffffff; }")
+
+    def _start_download(self):
+        url = self.update_info.get("download_url", "")
+        if not url:
+            self.progress_text.setText("❌ 下载链接为空")
+            self.progress_text.show()
+            return
+
+        if not getattr(sys, "frozen", False):
+            self.progress_text.setText("⚠️ 开发环境不执行自动更新，请在打包版中测试")
+            self.progress_text.show()
+            return
+
+        self.btn_update.setEnabled(False)
+        self.btn_update.setText("下载中...")
+        self.btn_skip.setEnabled(False)
+        self.progress_bar.setValue(0)
+        self.progress_bar.show()
+        self.progress_text.setText("正在连接服务器...")
+        self.progress_text.show()
+
+        self.download_worker = DownloadWorker(url)
+        self.download_worker.progress.connect(self._on_progress)
+        self.download_worker.download_finished.connect(self._on_download_finished)
+        self.download_worker.download_failed.connect(self._on_download_failed)
+        self.download_worker.start()
+
+    def _on_progress(self, downloaded, total):
+        if total > 0:
+            pct = int(downloaded * 100 / total)
+            self.progress_bar.setValue(pct)
+            mb_done = downloaded / (1024 * 1024)
+            mb_total = total / (1024 * 1024)
+            self.progress_text.setText(f"下载中... {mb_done:.1f} MB / {mb_total:.1f} MB")
+        else:
+            mb_done = downloaded / (1024 * 1024)
+            self.progress_text.setText(f"下载中... {mb_done:.1f} MB")
+
+    def _on_download_finished(self, path):
+        self._downloaded_path = path
+        self.progress_bar.setValue(100)
+        logger.info(f"升级包下载完成: {path}")
+
+        try:
+            self.progress_text.setText("✅ 下载完成，正在准备安装...")
+            source_dir = self._prepare_update_source(path)
+            self.progress_text.setText("✅ 安装准备完成，正在重启应用...")
+            self._launch_updater_and_restart(source_dir)
+        except Exception as e:
+            self.progress_text.setText(f"❌ 自动安装失败: {e}")
+            self.btn_update.setEnabled(True)
+            self.btn_update.setText("⬇️ 重试更新")
+            self.btn_skip.setEnabled(True)
+            self.btn_open_folder.show()
+            logger.error(f"自动更新失败: {e}")
+
+    def _on_download_failed(self, err):
+        self.progress_text.setText(f"❌ 下载失败: {err}")
+        self.btn_update.setEnabled(True)
+        self.btn_update.setText("⬇️ 重试下载")
+        self.btn_skip.setEnabled(True)
+        logger.error(f"升级包下载失败: {err}")
+
+    def _open_download_folder(self):
+        if self._downloaded_path and os.path.exists(self._downloaded_path):
+            folder = os.path.dirname(self._downloaded_path)
+            os.startfile(folder)
+
+    def _prepare_update_source(self, package_path):
+        """解压 zip 并定位可覆盖更新的根目录（包含当前 exe 名称）。"""
+        if not package_path.lower().endswith(".zip"):
+            raise Exception("当前仅支持 zip 升级包，请在后台上传 zip 包")
+
+        if not os.path.exists(package_path):
+            raise Exception("升级包文件不存在")
+
+        temp_dir = tempfile.mkdtemp(prefix="tb_auto_update_")
+        with zipfile.ZipFile(package_path, "r") as zf:
+            zf.extractall(temp_dir)
+
+        exe_name = os.path.basename(sys.executable)
+
+        direct_candidate = os.path.join(temp_dir, exe_name)
+        if os.path.exists(direct_candidate):
+            return temp_dir
+
+        for root, _, files in os.walk(temp_dir):
+            if exe_name in files:
+                return root
+
+        raise Exception("升级包中未找到可执行文件，请确认 zip 内包含完整发布目录")
+
+    def _launch_updater_and_restart(self, source_dir):
+        """生成批处理脚本：应用更新、更新本地版本号、启动新程序、自动退出当前程序。"""
+        current_exe = sys.executable
+        install_dir = os.path.dirname(current_exe)
+        exe_name = os.path.basename(current_exe)
+        new_version = self.update_info.get("version", "").strip()
+
+        if not new_version:
+            raise Exception("新版本号为空，无法执行自动更新")
+
+        script_dir = tempfile.mkdtemp(prefix="tb_updater_")
+        bat_path = os.path.join(script_dir, "apply_update.bat")
+
+        dst_config_path = os.path.join(install_dir, "config", "config.yaml")
+        ps_cmd = (
+            "$p='{p}'; "
+            "if (Test-Path $p) {{ "
+            "$c=Get-Content $p -Raw -Encoding UTF8; "
+            "$c=[regex]::Replace($c,'(?m)^(\\s*version\\s*:\\s*).*$','$1{ver}'); "
+            "Set-Content $p $c -Encoding UTF8 }}"
+        ).format(p=dst_config_path.replace("'", "''"), ver=new_version.replace("'", "''"))
+
+        bat_content = f'''@echo off
+setlocal
+chcp 65001 >nul
+set "SRC={source_dir}"
+set "DST={install_dir}"
+set "EXE={exe_name}"
+
+timeout /t 2 /nobreak >nul
+
+robocopy "%SRC%" "%DST%" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /XD "data" "config" >nul
+
+powershell -NoProfile -ExecutionPolicy Bypass -Command "{ps_cmd}"
+
+start "" "%DST%\\%EXE%"
+del "%~f0"
+'''
+
+        with open(bat_path, "w", encoding="utf-8") as f:
+            f.write(bat_content)
+
+        subprocess.Popen(["cmd", "/c", bat_path], close_fds=True)
+        logger.info("已启动更新器，应用即将自动重启")
+
+        app = QApplication.instance()
+        if app:
+            QTimer.singleShot(300, app.quit)
+        self.accept()

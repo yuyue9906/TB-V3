@@ -1,0 +1,11 @@
+app:
+  version: TBTool_V3.01-000
+paths:
+  download_dir: D:\project\今日任务
+server:
+  url: http://127.0.0.1:5000
+software_change:
+  firmware_compiler: 请填写固件编译人员姓名
+  project_engineer: 请填写项目工程师姓名
+user:
+  name: 请填写当前用户姓名

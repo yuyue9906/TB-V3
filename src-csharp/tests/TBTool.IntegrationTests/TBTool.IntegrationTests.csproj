@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><IsPackable>false</IsPackable><IsTestProject>true</IsTestProject><RootNamespace>TBTool.IntegrationTests</RootNamespace></PropertyGroup>
+  <ItemGroup><ProjectReference Include="..\..\src\TBTool.Application\TBTool.Application.csproj" /><ProjectReference Include="..\..\src\TBTool.Automation\TBTool.Automation.csproj" /><ProjectReference Include="..\..\src\TBTool.Infrastructure\TBTool.Infrastructure.csproj" /><PackageReference Include="Microsoft.Playwright" Version="1.61.0" /><PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" /><PackageReference Include="xunit" Version="2.9.2" /><PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" /></ItemGroup>
+</Project>

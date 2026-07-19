@@ -1,0 +1,14 @@
+powershell -ExecutionPolicy Bypass -File build_lite.ps1
+
+.\build_lite.ps1
+
+
+以上两个都行
+
+由于以上命令行只负责生成 .exe ，打包完成后您通常还需要手动（或通过脚本自动）完成以下两步：
+1. 同步配置 ：将 config/ 文件夹手动复制到 dist/TB_Auto_Assistant_Lite/ 目录下。
+2. 清理 Playwright (可选但建议) ：
+   进入 dist/TB_Auto_Assistant_Lite/_internal/playwright/driver/package/.local-browsers 目录。
+   - 删掉 包含 ffmpeg 和 headless_shell 的文件夹。
+   - 保留 包含 chromium-XXXX 的核心文件夹。
+建议： 除非有特殊需求，直接运行 build_lite.ps1 是最省心且能保证体积最小的方法。您可以把这个脚本文件收藏好。

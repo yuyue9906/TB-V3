@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><RootNamespace>TBTool.Updater</RootNamespace><AssemblyName>TBTool.Updater</AssemblyName></PropertyGroup>
+  <ItemGroup><ProjectReference Include="..\TBTool.Shared\TBTool.Shared.csproj" /></ItemGroup>
+</Project>

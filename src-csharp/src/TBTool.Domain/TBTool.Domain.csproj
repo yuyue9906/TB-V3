@@ -1,0 +1,3 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><RootNamespace>TBTool.Domain</RootNamespace><AssemblyName>TBTool.Domain</AssemblyName></PropertyGroup>
+</Project>

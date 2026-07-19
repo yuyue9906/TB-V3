@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Local application state and credentials
+**/auth.json
+config/config.yaml
+data/logs/
+*.log
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.*
+
+# Build and packaged output
+build/
+dist/
+*.spec.bak
+
+# .NET SDK and build output
+.dotnet/
+**/bin/
+**/obj/
+**/artifacts/
+TestResults/
+
+# IDE and OS files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+

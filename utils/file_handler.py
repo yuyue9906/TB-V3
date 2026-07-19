@@ -1,0 +1,478 @@
+import os
+import re
+import zipfile
+import logging
+
+logger = logging.getLogger("TB_Auto")
+
+try:
+    import fitz
+    from rapidocr_onnxruntime import RapidOCR
+    from pypinyin import pinyin, Style
+    OCR_AVAILABLE = True
+except ImportError:
+    OCR_AVAILABLE = False
+    logger.warning("⚠️ 未安装 PyMuPDF, rapidocr_onnxruntime 或 pypinyin，PDF 客户名称提取功能将不可用。")
+
+def get_existing_project_versions(base_path: str) -> set:
+    """
+    扫描目标保存路径下现有的项目文件夹，提取出其中包含的项目版本号。
+    返回一个包含版本号的集合 (set)，用于查重。
+    """
+    existing_versions = set()
+    if not os.path.exists(base_path):
+        return existing_versions
+        
+    # 匹配规则：以“项目”开头，后面跟着序号、横杠、客户名(可选)，最后是版本号
+    # 示例格式：项目1-XXX_61056-1.0-A 或者 项目2-61056-1.0-A
+    # 因为我们在创建时用的是：项目{x}-{customer_name}{project_version}
+    # 为了更稳定地提取版本号，我们可以通过项目名的特征来反向提取。
+    # 假设版本号特征为：数字+横杠+数字+字母 (如 61056-1.0-A)
+    # 我们用一个稍微宽松的正则来抓取类似版本号的字符串
+    version_pattern = re.compile(r'([A-Z0-9.-]+)$')
+    
+    for item in os.listdir(base_path):
+        item_path = os.path.join(base_path, item)
+        if os.path.isdir(item_path) and item.startswith("项目"):
+            match = version_pattern.search(item)
+            if match:
+                # 提取出的版本号
+                version = match.group(1)
+                # 因为我们的命名规则是 {customer_name}{project_version}，连在一起没有分隔符
+                # 这会导致反向解析困难。为了准确查重，我们在下文优化文件夹命名方式，增加一个下划线分隔符
+                pass
+
+    # 优化后的扫描逻辑（配合优化后的命名规则：项目x-客户名_版本号）
+    # 只要文件夹名包含特定的版本号模式，就将其提取出来。
+    # 更简单可靠的做法是：直接返回所有文件夹名组成的字符串列表，让调用方去进行子串匹配。
+    return set(os.listdir(base_path))
+
+def create_project_folder(base_path: str, customer_name: str, project_version: str) -> str:
+    """
+    在指定的基准路径下创建一个“项目文件夹”。
+    命名规则：项目x-客户名_版本号
+    """
+    if not os.path.exists(base_path):
+        os.makedirs(base_path)
+
+    # 查找现有的最大项目序号 x
+    max_x = 0
+    pattern = re.compile(r'^项目(\d+)-')
+    
+    for item in os.listdir(base_path):
+        item_path = os.path.join(base_path, item)
+        if os.path.isdir(item_path):
+            match = pattern.match(item)
+            if match:
+                current_x = int(match.group(1))
+                if current_x > max_x:
+                    max_x = current_x
+
+    # 新的项目序号
+    new_x = max_x + 1
+    
+    # 优化命名规则：增加下划线分隔符，方便人眼阅读和后续解析
+    # 示例：项目1-XXX_61056-1.0-A
+    if customer_name and project_version:
+        folder_name = f"项目{new_x}-{customer_name}{project_version}"
+    elif project_version:
+        folder_name = f"项目{new_x}-{project_version}"
+    else:
+        folder_name = f"项目{new_x}-项目文件夹"
+
+    full_path = os.path.join(base_path, folder_name)
+    
+    if not os.path.exists(full_path):
+        os.makedirs(full_path)
+        
+    return full_path
+
+def create_project_subfolders(project_folder_path: str):
+    """
+    在项目主文件夹内创建指定的标准子文件夹结构：
+    参考工程、工程文件、输出文件、输入文件
+    """
+    subfolders = ["参考工程", "工程文件", "输出文件", "输入文件"]
+    
+    for folder in subfolders:
+        subfolder_path = os.path.join(project_folder_path, folder)
+        if not os.path.exists(subfolder_path):
+            os.makedirs(subfolder_path)
+            
+    return True
+
+def process_word_title(docx_path: str, new_title: str):
+    """
+    预处理 Word 文档的首页标题：
+    1. 使用 zipfile 直接读取并修改底层的 XML 文件 (word/document.xml 等)
+    2. 使用正则表达式跨越 XML 标签匹配目标关键字，并替换为 new_title
+    3. 这种方式避免了 python-docx 解析第三方/不规范 docx 时的各种报错 (如 Package not found, NULL target 等)
+    """
+    try:
+        if not zipfile.is_zipfile(docx_path):
+            logger.warning(f"⚠️ 文件 {os.path.basename(docx_path)} 不是标准的 DOCX(ZIP) 格式，跳过标题预处理。")
+            return
+
+        # 要查找并替换的占位符目标关键字
+        keywords = [
+            "xxxxx-x.x-软件调试报告",
+            "xxxxx-x.x-软件概要设计文档",
+            "xxxxx-x.x-软件概要设计"
+        ]
+        
+        # 辅助函数：构建能够跨越 XML 标签匹配关键字的正则表达式
+        def build_xml_regex(keyword):
+            escaped_chars = [re.escape(c) for c in keyword]
+            # 允许字符之间存在任意的 XML 标签或空白字符
+            return r'(?:<[^>]+>|\s)*'.join(escaped_chars)
+            
+        patterns = [re.compile(build_xml_regex(kw)) for kw in keywords]
+        
+        # XML 字符转义 (防止新标题中有特殊字符破坏 XML)
+        new_title_xml = new_title.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+        replace_count = 0
+        
+        # 1. 读出所有的文件到内存字典中
+        item_dict = {}
+        with zipfile.ZipFile(docx_path, 'r') as zin:
+            for item in zin.infolist():
+                content = zin.read(item.filename)
+                
+                # 通常正文在 word/document.xml 中，但也可能在 header1.xml 等
+                if item.filename.startswith('word/') and item.filename.endswith('.xml'):
+                    content_str = content.decode('utf-8')
+                    original_str = content_str
+                    
+                    for pattern in patterns:
+                        # count=1 保证单个正则只替换第一处（通常是标题）
+                        content_str, count = pattern.subn(new_title_xml, content_str, count=1)
+                        replace_count += count
+                        
+                    if content_str != original_str:
+                        content = content_str.encode('utf-8')
+                        
+                item_dict[item.filename] = content
+                
+        # 2. 如果发生了替换，再写回 docx 文件
+        if replace_count > 0:
+            # 确保文件可写（shutil.copy2 会保留源文件只读属性，导致写回失败）
+            import stat
+            current_mode = os.stat(docx_path).st_mode
+            if not (current_mode & stat.S_IWRITE):
+                os.chmod(docx_path, current_mode | stat.S_IWRITE)
+                logger.info(f"已移除文件只读属性: {os.path.basename(docx_path)}")
+            with zipfile.ZipFile(docx_path, 'w', zipfile.ZIP_DEFLATED) as zout:
+                for filename, content in item_dict.items():
+                    zout.writestr(filename, content)
+            logger.info(f"✅ 成功更新文档标题(底层XML匹配): {os.path.basename(docx_path)} -> {new_title}")
+        else:
+            logger.warning(f"⚠️ 在文档 {os.path.basename(docx_path)} 底层中未找到可匹配的关键字，可能是模板占位符已被修改。")
+            
+    except Exception as e:
+        logger.error(f"❌ 处理 Word 文档标题时出错 {os.path.basename(docx_path)}: {e}")
+
+def copy_template_files(base_path: str, target_project_folder: str, project_version: str):
+    """
+    从 base_path 下的 "BMSAutoProSourceFile" 文件夹中复制指定的模板文件到新创建的项目文件夹中。
+    1. 将 chekList_协议V1.0 里的所有文件复制到项目文件夹里
+    2. 将 chekListV1.0 里的所有文件复制到项目文件夹里
+    3. 将特定的几个根目录文件复制到项目文件夹里
+    4. 将四个带有占位符的文档复制到“输出文件”文件夹中，并用 project_version 替换占位符
+    """
+    import shutil
+    
+    source_dir = os.path.join(base_path, "BMSAutoProSourceFile")
+    
+    if not os.path.exists(source_dir):
+        raise FileNotFoundError(f"{base_path} 路径下找不到“BMSAutoProSourceFile”文件夹，请检查")
+        
+    logger.info(f"开始从 {source_dir} 复制模板文件到 {target_project_folder}...")
+
+    # 辅助函数：复制文件夹内所有文件到目标目录（不包含子文件夹）
+    def copy_files_from_dir(src_sub_dir):
+        full_src_dir = os.path.join(source_dir, src_sub_dir)
+        if os.path.exists(full_src_dir) and os.path.isdir(full_src_dir):
+            for item in os.listdir(full_src_dir):
+                s = os.path.join(full_src_dir, item)
+                if os.path.isfile(s):
+                    shutil.copy2(s, target_project_folder)
+            logger.info(f"已复制 {src_sub_dir} 目录下的文件。")
+        else:
+            logger.warning(f"⚠️ 找不到源文件夹: {full_src_dir}")
+
+    try:
+        # 1. 复制 chekList_协议V1.0 里的所有文件
+        copy_files_from_dir("chekList_协议V1.0")
+        
+        # 2. 复制 chekListV1.0 里的所有文件
+        copy_files_from_dir("chekListV1.0")
+        
+        # 3. 复制指定的几个根目录文件
+        specific_files = [
+            "autoRUN-4.exe",
+            "hasher_V0.0.2.exe",
+            "ModifyBMSConfigPara.exe",
+            "ModifyIAROutputFileName.exe",
+            "PCB板信息表.xlsx"
+        ]
+        
+        for file_name in specific_files:
+            src_file = os.path.join(source_dir, file_name)
+            if os.path.exists(src_file):
+                shutil.copy2(src_file, target_project_folder)
+                logger.info(f"已复制文件: {file_name}")
+            else:
+                logger.warning(f"⚠️ 找不到源文件: {src_file}")
+                
+        # 4. 复制并重命名带有占位符的四个文档到“输出文件”
+        output_dir = os.path.join(target_project_folder, "输出文件")
+        placeholder_files = [
+            "xxxxx-x.x-SVN路径&软件变更说明.xlsx",
+            "xxxxx-x.x-程序自检表.xlsx",
+            "xxxxx-x.x-软件调试报告.docx",
+            "xxxxx-x.x-软件概要设计文档.docx"
+        ]
+        
+        for file_name in placeholder_files:
+            src_file = os.path.join(source_dir, file_name)
+            if os.path.exists(src_file):
+                # 将 "xxxxx-x.x" 替换为 project_version
+                new_file_name = file_name.replace("xxxxx-x.x", project_version)
+                dest_file = os.path.join(output_dir, new_file_name)
+                shutil.copy2(src_file, dest_file)
+                logger.info(f"已复制并重命名文件: {file_name} -> {new_file_name}")
+                
+                # ------ 预处理 Word 标题 ------
+                if dest_file.endswith(".docx") and ("软件调试报告" in new_file_name or "软件概要设计" in new_file_name):
+                    # 获取文件名（不含扩展名）
+                    base_name = os.path.splitext(new_file_name)[0]
+                    # 删除“文档”二字，确保格式严格等于实际文件名且不含“文档”
+                    new_title = base_name.replace("文档", "")
+                    process_word_title(dest_file, new_title)
+                # -----------------------------
+            else:
+                logger.warning(f"⚠️ 找不到源文件: {src_file}")
+                
+        return True
+    except Exception as e:
+        logger.error(f"❌ 复制模板文件时出错: {e}")
+        return False
+
+def wait_for_downloads_to_complete(download_dir: str, timeout_seconds: int = 120):
+    """
+    等待指定目录下的所有下载完成。
+    通过检查目录下是否存在以 '.crdownload' 结尾的临时文件来判断。
+    如果超过 timeout_seconds 仍未完成，则抛出超时异常。
+    """
+    import time
+    import glob
+    
+    logger.info(f"开始监控下载目录: {download_dir}")
+    start_time = time.time()
+    
+    while True:
+        # 查找目录下所有的 .crdownload 文件
+        crdownloads = glob.glob(os.path.join(download_dir, "*.crdownload"))
+        
+        if not crdownloads:
+            # 还需要确保有真实文件下载下来，但为了通用性，这里只要没有 .crdownload 就认为下载完成
+            logger.info("所有文件下载完成。")
+            return True
+            
+        elapsed = time.time() - start_time
+        if elapsed > timeout_seconds:
+            logger.warning(f"下载超时！超过了 {timeout_seconds} 秒。未完成的文件: {crdownloads}")
+            return False
+            
+        logger.info(f"仍在下载中，剩余未完成文件数: {len(crdownloads)}... 等待2秒后重试")
+        time.sleep(2)
+
+def open_folder_in_explorer(folder_path: str):
+    """
+    在操作系统的文件管理器中打开指定文件夹。
+    兼容 Windows, macOS, Linux
+    """
+    import platform
+    import subprocess
+    
+    if not os.path.exists(folder_path):
+        return
+
+    try:
+        current_os = platform.system()
+        if current_os == 'Windows':
+            os.startfile(folder_path)
+        elif current_os == 'Darwin':  # macOS
+            subprocess.Popen(['open', folder_path])
+        else:  # Linux / Unix
+            subprocess.Popen(['xdg-open', folder_path])
+    except Exception as e:
+        logger.error(f"打开文件夹失败: {e}")
+
+
+def _pinyin_initials(value: str) -> str:
+    """返回中文字符串的拼音首字母。"""
+    return "".join(
+        syllable[0][0].upper()
+        for syllable in pinyin(value, style=Style.FIRST_LETTER)
+    )
+
+
+def _find_name_by_initials(text: str, customer_abbr: str):
+    """在单个连续文本区域中查找与客户缩写匹配的中文简称。"""
+    chinese_chars = "".join(re.findall(r'[\u4e00-\u9fa5]', text or ""))
+    size = len(customer_abbr)
+    for index in range(len(chinese_chars) - size + 1):
+        candidate = chinese_chars[index:index + size]
+        if _pinyin_initials(candidate) == customer_abbr:
+            return candidate
+    return None
+
+
+def _extract_customer_name_from_ocr_result(result, customer_abbr: str):
+    """
+    优先从 OCR 结果的“客户名称”字段提取客户简称。
+
+    OCR 可能把标签和值识别为同一行，也可能分成相邻两行。字段
+    提取失败时，才按单行回退扫描，且不再把整页文本拼接，避免产生
+    跨字段的假匹配。
+    """
+    texts = [str(item[1]).strip() for item in (result or []) if len(item) > 1 and item[1]]
+    stop_labels = ("客户型号", "客户料号", "产品型号", "版本", "型号")
+
+    for index, text in enumerate(texts):
+        if "客户名称" not in text:
+            continue
+
+        field_parts = [text.split("客户名称", 1)[1]]
+        for following in texts[index + 1:index + 4]:
+            if any(label in following for label in stop_labels):
+                break
+            field_parts.append(following)
+
+        found = _find_name_by_initials("".join(field_parts), customer_abbr)
+        if found:
+            return found
+
+    # 如果标签没有被识别，优先检查明显的公司名称行，避免产品
+    # 标题中的“锂户”等文字比真实客户名更早被匹配。
+    company_markers = ("公司", "集团", "科技", "能源", "电子", "电气")
+    for text in texts:
+        if not any(marker in text for marker in company_markers):
+            continue
+        found = _find_name_by_initials(text, customer_abbr)
+        if found:
+            return found
+
+    # 兼容更旧的规格书，但禁止跨行拼接。
+    for text in texts:
+        found = _find_name_by_initials(text, customer_abbr)
+        if found:
+            return found
+    return None
+
+def extract_chinese_name_and_rename(project_folder: str, customer_abbr: str) -> str:
+    """
+    在项目文件夹的“输入文件”目录中，扫描符合条件的 PDF 文件，
+    使用 OCR 提取第一页的文本，根据 customer_abbr (拼音首字母) 匹配客户中文名称，
+    并将该中文名称插入到项目文件夹名中的 customer_abbr 前面。
+    返回: 修改后的项目文件夹完整路径 (如果未修改则返回原路径)
+    """
+    if not OCR_AVAILABLE:
+        logger.warning("⚠️ OCR 相关库未安装，跳过 PDF 客户名称提取。")
+        return project_folder
+        
+    customer_abbr = (customer_abbr or "").strip()
+    customer_abbr_letters = "".join([c for c in customer_abbr if c.isalpha()])
+    logger.info(f"🔎 客户缩写解析: 原始='{customer_abbr}' -> 字母部分='{customer_abbr_letters}'")
+    if not customer_abbr_letters:
+        logger.warning(f"⚠️ 客户缩写 '{customer_abbr}' 无效或不含字母，跳过提取。")
+        return project_folder
+        
+    input_dir = os.path.join(project_folder, "输入文件")
+    if not os.path.exists(input_dir):
+        return project_folder
+        
+    # 1. 扫描符合条件的 PDF 文件
+    target_pdf = None
+    candidate_pdfs = []
+    for file_name in os.listdir(input_dir):
+        if not file_name.lower().endswith(".pdf"):
+            continue
+            
+        # 包含关键词“规格”或“确认书”
+        if "规格" in file_name or "确认书" in file_name:
+            if "回签" not in file_name:
+                candidate_pdfs.append(file_name)
+                target_pdf = os.path.join(input_dir, file_name)
+                break
+                
+    if not target_pdf:
+        logger.info("ℹ️ 未在输入文件夹找到符合提取条件的 PDF 规格确认书。")
+        if candidate_pdfs:
+            logger.info("ℹ️ 候选PDF被排除(可能被规则过滤):")
+            for name in candidate_pdfs[:10]:
+                logger.info(f"  - {name}")
+        return project_folder
+        
+    logger.info(f"📄 找到规格确认书 PDF: {os.path.basename(target_pdf)}，开始进行 OCR 提取客户名称...")
+    
+    # 2. 提取 PDF 第一页文本
+    try:
+        doc = fitz.open(target_pdf)
+        if len(doc) == 0:
+            doc.close()
+            return project_folder
+            
+        page = doc[0]
+        # 提高分辨率以提升 OCR 准确率 (dpi=200)
+        pix = page.get_pixmap(matrix=fitz.Matrix(2, 2))
+        img_bytes = pix.tobytes("png")
+        
+        ocr = RapidOCR()
+        result, _ = ocr(img_bytes)
+        
+        # 释放 PDF 文件句柄，非常重要，否则后续重命名文件夹会报 WinError 5 拒绝访问
+        doc.close()
+        
+        if not result:
+            logger.warning("⚠️ OCR 未能从 PDF 首页提取到任何文本。")
+            return project_folder
+            
+    except Exception as e:
+        logger.error(f"❌ 读取或 OCR 解析 PDF 时出错: {e}")
+        return project_folder
+        
+    # 3. 优先从“客户名称”字段提取，再使用不跨行的兼容回退。
+    customer_abbr_upper = customer_abbr_letters.upper()
+    found_chinese_name = _extract_customer_name_from_ocr_result(result, customer_abbr_upper)
+            
+    if found_chinese_name:
+        logger.info(f"🎉 成功匹配到客户中文名称: {found_chinese_name}")
+        logger.info(f"✅ OCR提取成功：缩写='{customer_abbr_letters}' -> 中文名='{found_chinese_name}'")
+        
+        # 4. 重命名项目文件夹
+        base_path = os.path.dirname(project_folder)
+        old_folder_name = os.path.basename(project_folder)
+        
+        # 寻找 customer_abbr 在文件夹名中的位置并替换
+        # 比如：项目1-YH51964-2.0 -> 项目1-元亨YH51964-2.0
+        # 为了防止误替换（比如版本号里也有YH），我们最好只替换一次
+        if customer_abbr_letters in old_folder_name:
+            new_folder_name = old_folder_name.replace(customer_abbr_letters, f"{found_chinese_name}{customer_abbr_letters}", 1)
+            new_project_folder = os.path.join(base_path, new_folder_name)
+            
+            try:
+                os.rename(project_folder, new_project_folder)
+                logger.info(f"✅ 项目文件夹已重命名: {old_folder_name} -> {new_folder_name}")
+                return new_project_folder
+            except Exception as e:
+                logger.error(f"❌ 重命名项目文件夹失败: {e}")
+                return project_folder
+        else:
+            logger.warning(f"⚠️ 文件夹名 '{old_folder_name}' 中未包含客户缩写 '{customer_abbr_letters}'，跳过重命名。")
+            return project_folder
+    else:
+        logger.info(f"ℹ️ PDF 首页中未找到与缩写 '{customer_abbr_letters}' 匹配的纯汉字串。")
+        return project_folder
