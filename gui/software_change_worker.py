@@ -19,6 +19,10 @@ class SoftwareChangeWorker(QThread):
     ELEMENT_TIMEOUT_MS = 7000
     # 项目位置弹层会异步请求项目数据，网络较慢时需要更长等待时间。
     PROJECT_PICKER_TIMEOUT_MS = 15000
+    FIRMWARE_COMPILER_ALTERNATES = {
+        "何佳薇": "邱小娟",
+        "邱小娟": "何佳薇",
+    }
 
     def __init__(
         self,
@@ -198,9 +202,7 @@ class SoftwareChangeWorker(QThread):
             "7秒内既未找到已选执行人的移除按钮，也未找到“待认领”入口"
         )
 
-    def _fill_assignee_search(self, page, assignee_name=None):
-        assignee_name = assignee_name or self.assignee_name
-        self._click_assignee_picker(page)
+    def _fill_open_assignee_search(self, page, assignee_name):
         selectors = [
             ".next-overlay-wrapper.opened input[placeholder='搜索']",
             ".next-overlay-wrapper.opened input[placeholder*='搜索']",
@@ -212,6 +214,11 @@ class SoftwareChangeWorker(QThread):
             return self._fill_first_visible(page, selectors, assignee_name)
         except Exception as exc:
             raise Exception(f"未能定位或填写人员搜索框: {exc}")
+
+    def _fill_assignee_search(self, page, assignee_name=None):
+        assignee_name = assignee_name or self.assignee_name
+        self._click_assignee_picker(page)
+        return self._fill_open_assignee_search(page, assignee_name)
 
     def _click_assignee_result(self, page, assignee_name=None):
         assignee_name = assignee_name or self.assignee_name
@@ -234,6 +241,44 @@ class SoftwareChangeWorker(QThread):
 
     def _select_current_user_as_assignee(self, page):
         self._select_assignee(page, self.assignee_name)
+
+    def _select_firmware_compiler_with_fallback(self, page):
+        """Select the configured compiler, swapping the two known users on miss."""
+        preferred = self.firmware_compiler_name
+        alternate = self.FIRMWARE_COMPILER_ALTERNATES.get(preferred)
+        try:
+            self._select_assignee(page, preferred)
+            return preferred
+        except Exception as preferred_error:
+            if not alternate:
+                raise
+            preferred_error_text = str(preferred_error)
+            self._log(
+                f"未找到固件编译人员“{preferred}”，正在改为尝试“{alternate}”..."
+            )
+
+        try:
+            # The failed result lookup normally leaves the picker open, so
+            # replace its search text directly. If the picker was closed by a
+            # UI refresh, reopen it once and retry the alternate name.
+            try:
+                self._fill_open_assignee_search(page, alternate)
+            except Exception:
+                try:
+                    page.keyboard.press("Escape")
+                except Exception:
+                    pass
+                self._fill_assignee_search(page, alternate)
+            self._click_assignee_result(page, alternate)
+        except Exception as alternate_error:
+            raise Exception(
+                f"固件编译人员“{preferred}”和备用人员“{alternate}”均未找到: "
+                f"首选错误={preferred_error_text}; 备用错误={alternate_error}"
+            ) from alternate_error
+
+        self.firmware_compiler_name = alternate
+        self._log(f"已改用备用固件编译人员: {alternate}")
+        return alternate
 
     def _click_due_date_picker(self, page):
         empty_date_selectors = [
@@ -2306,7 +2351,7 @@ class SoftwareChangeWorker(QThread):
         self._fill_compilation_task_title(page)
 
         self._log(f"正在选择固件编译人员: {self.firmware_compiler_name}")
-        self._select_assignee(page, self.firmware_compiler_name)
+        self._select_firmware_compiler_with_fallback(page)
 
         self._log("正在清理并设置固件编译任务开始时间...")
         self._click_start_date_picker(page)
