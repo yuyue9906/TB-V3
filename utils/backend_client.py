@@ -244,3 +244,26 @@ def get_backend_client() -> BackendClient:
                     legacy_log_upload=legacy_logs,
                 )
     return _client_instance
+
+
+def reset_backend_client(reason: str = "privacy_settings_changed") -> BackendClient:
+    """Rebuild the singleton after an explicit privacy-setting change.
+
+    Revocation shuts down the active session before the disabled replacement
+    purges locally queued telemetry and installation credentials.
+    """
+    global _client_instance
+    with _client_lock:
+        previous = _client_instance
+        _client_instance = None
+    if previous is not None:
+        try:
+            from config.settings import settings
+
+            if not _as_bool(settings.get("telemetry.enabled", False), False):
+                # Do not enqueue or deliver a final event after consent was revoked.
+                previous.telemetry.enabled = False
+            previous.shutdown(reason=reason)
+        except Exception:
+            logger.exception("[Telemetry] Could not close the previous telemetry client")
+    return get_backend_client()

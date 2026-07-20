@@ -10,9 +10,12 @@ server:
   url: https://47.102.140.22:8443
 
 telemetry:
-  # Privacy-safe default: obtain user consent before changing this to true.
+  # Privacy-safe default. The first-run dialog records an explicit choice.
   # Enrollment token only. The server-issued installation token is DPAPI-protected.
   enabled: false
+  decision: ""
+  notice_version: ""
+  decision_recorded_at: ""
   consent_version: ""
   consent_recorded_at: ""
   token_env: TB_TELEMETRY_TOKEN

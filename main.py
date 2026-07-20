@@ -29,7 +29,7 @@ from gui.software_change_worker import SoftwareChangeWorker
 from playwright.sync_api import sync_playwright
 from utils.logger import setup_logger, LogSignal, GuiLogHandler
 from gui.update_dialog import UpdateCheckWorker, UpdateDialog
-from utils.backend_client import get_backend_client
+from utils.backend_client import get_backend_client, reset_backend_client
 from utils.telemetry import classify_activity_step, safe_project_ref
 import logging
 
@@ -699,7 +699,12 @@ class MainWindow(QMainWindow):
 
         self.btn_login = QPushButton("� 未登录 (点击登录)")
         self.btn_login.clicked.connect(self.run_login_mode)
+
+        self.btn_privacy = QPushButton("数据与隐私")
+        self.btn_privacy.setToolTip("查看、开启或撤回可选的使用情况上报")
+        self.btn_privacy.clicked.connect(self.open_privacy_preferences)
         
+        nav_layout.addWidget(self.btn_privacy)
         nav_layout.addWidget(self.btn_login)
         
         main_layout.addLayout(nav_layout)
@@ -783,6 +788,28 @@ class MainWindow(QMainWindow):
         
         # bottom_layout 的 stretch 设置为 1，这意味着当窗口被拉大时，所有的额外空间都分配给日志区域
         main_layout.addLayout(bottom_layout, stretch=1)
+
+    def open_privacy_preferences(self):
+        """Let the user change telemetry consent and apply it immediately."""
+        from gui.telemetry_consent_dialog import edit_privacy_preferences
+
+        decision = edit_privacy_preferences(self)
+        if decision is None:
+            return
+        self._telemetry = reset_backend_client()
+        self._telemetry.start()
+        if decision:
+            QMessageBox.information(
+                self,
+                "数据与隐私",
+                "已开启使用情况上报。之后每次启动都会自动上报，直到你撤回同意。",
+            )
+        else:
+            QMessageBox.information(
+                self,
+                "数据与隐私",
+                "已停止使用情况上报，并清除了本机待发数据和遥测安装凭据。",
+            )
 
     def switch_mode(self, index):
         """切换视图模式"""
@@ -1689,6 +1716,9 @@ class MainWindow(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    from gui.telemetry_consent_dialog import prompt_for_first_run
+
+    prompt_for_first_run()
     window = MainWindow()
     window.show()
 
