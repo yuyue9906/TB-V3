@@ -6,8 +6,8 @@ paths:
   storage_state: data/auth.json
 
 server:
-  # Replace this after the backend deployment port has been confirmed.
-  url: http://127.0.0.1:5000
+  # Production backend. Telemetry still remains disabled until explicit consent.
+  url: https://47.102.140.22:8443
 
 telemetry:
   # Privacy-safe default: obtain user consent before changing this to true.
