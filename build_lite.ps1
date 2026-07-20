@@ -5,7 +5,7 @@ $python = "python"
 $pipIndexUrl = "https://pypi.tuna.tsinghua.edu.cn/simple"
 $pipTrustedHost = "pypi.tuna.tsinghua.edu.cn"
 $playwrightDownloadHost = "https://npmmirror.com/mirrors/playwright"
-$app_version = "TBTool_V3.01-000"
+$app_version = "TBTool_V3.02-000"
 if (Test-Path "config\config.example.yaml") {
     $cfg_raw = Get-Content "config\config.example.yaml" -Raw -Encoding UTF8
     if ($cfg_raw -match "(?m)^\s*version\s*:\s*(.+)$") {
@@ -14,7 +14,7 @@ if (Test-Path "config\config.example.yaml") {
 }
 $app_name = ($app_version -replace "[^A-Za-z0-9._-]", "_")
 if (!$app_name) {
-    $app_name = "TBTool_V3.01-000"
+    $app_name = "TBTool_V3.02-000"
 }
 
 function Invoke-CheckedCommand {

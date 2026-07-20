@@ -1,5 +1,5 @@
 app:
-  version: TBTool_V3.01-000
+  version: TBTool_V3.02-000
 
 paths:
   download_dir: ""
