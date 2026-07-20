@@ -1190,20 +1190,10 @@ class TelemetryClient:
                 self._queue_heartbeat()
                 self._persist_pending_items()
 
-            can_send = self.enabled and bool(
-                self.token or self.enrollment_token
-            ) and bool(self.server_url)
-            if (
-                self.enabled
-                and not self.token
-                and not self.enrollment_token
-                and not self._warned_missing_token
-            ):
-                _logger.warning(
-                    "[Telemetry] No enrollment or installation credential is available; "
-                    "events remain in the local outbox"
-                )
-                self._warned_missing_token = True
+            # A new installation may register anonymously on servers that
+            # explicitly enable public demo registration. Every subsequent
+            # request still requires the server-issued installation token.
+            can_send = self.enabled and bool(self.server_url)
             try:
                 sent_or_attempted = self._process_once() if can_send else False
             except Exception as exc:
@@ -1257,7 +1247,7 @@ class TelemetryClient:
                 if kind == "register"
                 else installation_token
             )
-        if not send_token:
+        if kind != "register" and not send_token:
             return False
         endpoint = self._ENDPOINTS[kind]
         decoded = [json.loads(row[2]) for row in rows]
@@ -1272,10 +1262,11 @@ class TelemetryClient:
 
         headers = {
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {send_token}",
             "X-Client-ID": self.client_id,
             "User-Agent": f"TB-V3/{self.app_version or 'unknown'}",
         }
+        if send_token:
+            headers["Authorization"] = f"Bearer {send_token}"
         try:
             result = self._transport(endpoint, request_payload, headers)
             if kind == "register":
@@ -1347,7 +1338,7 @@ class TelemetryClient:
         code should rely on the background worker.
         """
         self._persist_pending_items()
-        if self.enabled and (self.token or self.enrollment_token) and self.server_url:
+        if self.enabled and self.server_url:
             return self._process_once()
         return False
 

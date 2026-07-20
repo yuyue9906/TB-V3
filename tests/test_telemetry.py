@@ -357,10 +357,28 @@ class TelemetryClientTests(unittest.TestCase):
             event_ids = [item["event_id"] for item in event_calls[0][1]["events"]]
             self.assertEqual(len(event_ids), len(set(event_ids)))
 
+    def test_public_registration_bootstraps_without_enrollment_token(self):
+        with tempfile.TemporaryDirectory() as state_dir:
+            transport = RecordingTransport()
+            client = self.make_client(state_dir, transport=transport, token="")
+            client.start()
+            self.drain(client)
+
+            self.assertTrue(transport.calls[0][0].endswith("/client/register"))
+            self.assertNotIn("Authorization", transport.calls[0][2])
+            self.assertEqual(client.token, "installation-token-v1")
+            self.assertTrue(
+                all(
+                    call[2].get("Authorization")
+                    == "Bearer installation-token-v1"
+                    for call in transport.calls[1:]
+                )
+            )
+
     def test_missing_installation_token_never_advances_past_register(self):
         with tempfile.TemporaryDirectory() as state_dir:
             transport = RecordingTransport(installation_token=None)
-            client = self.make_client(state_dir, transport=transport)
+            client = self.make_client(state_dir, transport=transport, token="")
             client.start()
             client.report_event("feature_opened", "download", "open")
             for _ in range(3):
