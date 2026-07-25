@@ -15,6 +15,7 @@ import shutil
 import tempfile
 import subprocess
 import time
+import re
 
 from utils.update_integrity import (
     extract_upgrade_zip,
@@ -110,6 +111,7 @@ class UpdateDialog(QDialog):
         self.download_worker = None
         self._downloaded_path = None
         self._download_started_at = None
+        self._target_exe_name = None
 
         self.setWindowTitle("发现新版本")
         self.setFixedSize(460, 380)
@@ -429,7 +431,7 @@ class UpdateDialog(QDialog):
             pass
 
     def _prepare_update_source(self, package_path):
-        """解压 zip 并定位可覆盖更新的根目录（包含当前 exe 名称）。"""
+        """解压 zip 并定位包含目标版本 EXE 的可覆盖更新根目录。"""
         if not package_path.lower().endswith(".zip"):
             raise Exception("当前仅支持 zip 升级包，请在后台上传 zip 包")
 
@@ -439,7 +441,8 @@ class UpdateDialog(QDialog):
         temp_dir = tempfile.mkdtemp(prefix="tb_auto_update_")
         try:
             extract_upgrade_zip(package_path, temp_dir)
-            exe_name = os.path.basename(sys.executable)
+            exe_name = self._expected_update_executable_name()
+            self._target_exe_name = exe_name
 
             direct_candidate = os.path.join(temp_dir, exe_name)
             if os.path.isfile(direct_candidate):
@@ -459,16 +462,27 @@ class UpdateDialog(QDialog):
                     shutil.rmtree(temp_dir, ignore_errors=True)
                     return trusted_source
 
-            raise Exception("升级包中未找到可执行文件，请确认 zip 内包含完整发布目录")
+            raise Exception(
+                f"升级包中未找到目标可执行文件 {exe_name}，请确认 zip 内包含完整发布目录"
+            )
         except Exception:
             shutil.rmtree(temp_dir, ignore_errors=True)
             raise
+
+    def _expected_update_executable_name(self):
+        """Derive the target EXE name from the server-issued release version."""
+        version = str(self.update_info.get("version") or "").strip()
+        if not version:
+            raise Exception("新版本号为空，无法识别升级包中的可执行文件")
+        if re.fullmatch(r"[A-Za-z0-9._-]+", version) is None:
+            raise Exception("新版本号包含非法字符，已取消安装")
+        return f"{version}.exe"
 
     def _launch_updater_and_restart(self, source_dir):
         """生成批处理脚本：应用更新、更新本地版本号、启动新程序、自动退出当前程序。"""
         current_exe = sys.executable
         install_dir = os.path.dirname(current_exe)
-        exe_name = os.path.basename(current_exe)
+        exe_name = self._target_exe_name or os.path.basename(current_exe)
         new_version = self.update_info.get("version", "").strip()
 
         if not new_version:

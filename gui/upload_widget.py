@@ -2,8 +2,8 @@ import os
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
                                QPushButton, QListWidget, QListWidgetItem, QFileDialog, QProgressBar,
                                QFrame, QLineEdit, QSizePolicy)
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QIcon, QColor, QDoubleValidator
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QIcon, QColor, QDoubleValidator, QPalette
 from config.settings import settings
 
 class DragDropArea(QFrame):
@@ -73,10 +73,12 @@ class UploadWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.pending_items = []
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.setup_ui()
 
     def setup_ui(self):
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(15)
 
         # 拖拽区 (占满大部分空间)
@@ -123,6 +125,10 @@ class UploadWidget(QWidget):
         self.reviewer_input.setFixedWidth(120)
         self.reviewer_input.setMaxLength(50)
         self.reviewer_input.setText(str(settings.get("upload.reviewer_name", "") or ""))
+        reviewer_palette = self.reviewer_input.palette()
+        reviewer_palette.setColor(QPalette.Text, QColor("#212529"))
+        reviewer_palette.setColor(QPalette.PlaceholderText, QColor("#868e96"))
+        self.reviewer_input.setPalette(reviewer_palette)
         self.reviewer_input.setStyleSheet("""
             QLineEdit {
                 border: 1px solid #ced4da;
@@ -134,6 +140,8 @@ class UploadWidget(QWidget):
                 border: 1px solid #80bdff;
             }
         """)
+        # Qt 样式表会重建控件 palette，必须在样式设置后重新应用占位色。
+        self.reviewer_input.setPalette(reviewer_palette)
         self.reviewer_input.textChanged.connect(self._save_reviewer_name)
         reviewer_layout.addWidget(reviewer_label)
         reviewer_layout.addWidget(self.reviewer_input)
@@ -148,6 +156,10 @@ class UploadWidget(QWidget):
         self.hours_input.setPlaceholderText("必填, 如: 2.5")
         self.hours_input.setFixedWidth(100)
         self.hours_input.setValidator(QDoubleValidator(0, 999.9, 1, self))
+        hours_palette = self.hours_input.palette()
+        hours_palette.setColor(QPalette.Text, QColor("#212529"))
+        hours_palette.setColor(QPalette.PlaceholderText, QColor("#868e96"))
+        self.hours_input.setPalette(hours_palette)
         self.hours_input.setStyleSheet("""
             QLineEdit {
                 border: 1px solid #ced4da;
@@ -159,6 +171,7 @@ class UploadWidget(QWidget):
                 border: 1px solid #80bdff;
             }
         """)
+        self.hours_input.setPalette(hours_palette)
         hours_layout.addWidget(hours_label)
         hours_layout.addWidget(self.hours_input)
         
@@ -256,3 +269,9 @@ class UploadWidget(QWidget):
         self.btn_upload.setEnabled(True)
         self.pending_items.clear() # 清空缓存以便下次拖拽
         self.drop_area.set_text("将文件夹或文件拖拽至此\n或点击下方按钮选择")
+
+    def sizeHint(self):
+        return QSize(760, 250)
+
+    def minimumSizeHint(self):
+        return QSize(560, 230)

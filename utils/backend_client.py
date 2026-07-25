@@ -26,6 +26,23 @@ def _as_bool(value: Any, default: bool) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def is_update_for_current_version(
+    update_info: Optional[Dict[str, Any]], current_version: Any
+) -> bool:
+    """Return whether a server release should be shown to this client.
+
+    The release service intentionally treats every non-matching version as an
+    update candidate. This supports both older clients and test clients whose
+    version differs from the currently published release. A same-version
+    response is suppressed client-side as a defensive backstop.
+    """
+    if not isinstance(update_info, dict):
+        return False
+    target = str(update_info.get("version") or "").strip()
+    current = str(current_version or "").strip()
+    return bool(target) and target.casefold() != current.casefold()
+
+
 class BackendClient:
     """Keep legacy call sites working while exposing the v1 telemetry API.
 
@@ -123,7 +140,12 @@ class BackendClient:
                 response_body = response.read()
                 status_code = getattr(response, "status", 200)
                 result = json.loads(response_body.decode("utf-8"))
-            update_info = result.get("data") if result.get("code") == 200 else None
+            candidate = result.get("data") if result.get("code") == 200 else None
+            update_info = (
+                candidate
+                if is_update_for_current_version(candidate, version)
+                else None
+            )
             self.report_event(
                 "update_checked",
                 "update",

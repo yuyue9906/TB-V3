@@ -13,6 +13,7 @@ class FirmwareCompilerFallbackTests(unittest.TestCase):
             iteration_text="iteration",
             project_engineer_name="engineer",
             firmware_compiler_name=compiler,
+            work_hours="0.5",
         )
         worker._log = Mock()
         return worker
