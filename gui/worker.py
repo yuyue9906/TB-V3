@@ -18,7 +18,6 @@ import traceback
 import logging
 from pages.task_page import TaskPage
 from utils.file_handler import create_project_folder, get_existing_project_versions, open_folder_in_explorer, create_project_subfolders, wait_for_downloads_to_complete, copy_template_files, extract_chinese_name_and_rename
-from utils.customer_name_cache import CustomerNameResolver, rename_project_folder_with_customer_cn
 from utils.doc_overview_design import modify_overview_design_doc
 
 class AutoWorker(QThread):
@@ -37,11 +36,9 @@ class AutoWorker(QThread):
         self.logger = logging.getLogger("TB_Auto")
 
     def _load_config(self):
-        config_path = os.path.join("config", "config.yaml")
-        if not os.path.exists(config_path):
-            return {}
-        with open(config_path, "r", encoding="utf-8") as f:
-            return yaml.safe_load(f)
+        from config.settings import settings
+
+        return settings.config or {}
 
     def log_and_emit(self, message, level="info"):
         """辅助方法：同步到终端和信号槽"""
@@ -57,18 +54,26 @@ class AutoWorker(QThread):
         # 所以我们可以根据需要精简信号发送
         # self.log_signal.emit(message) # 注释掉，避免重复
 
+    @staticmethod
+    def _can_prepare_download(customer_name, save_path):
+        """客户名称缺失时，只要有保存路径仍应继续创建目录和下载。"""
+        return bool(customer_name) or bool(save_path)
+
     def run(self):
         """线程入口函数，执行自动化逻辑"""
         self.logger.info("🚀 自动化线程启动...")
         
         playwright = None
         context = None
-        customer_name_resolver = None
         try:
             playwright = sync_playwright().start()
             
             # 1. 状态管理：尝试加载 Cookie
-            auth_path = self.config.get('paths', {}).get('storage_state', "data/auth.json")
+            from config.settings import settings
+
+            auth_path = settings.resolve_path(
+                self.config.get('paths', {}).get('storage_state', "data/auth.json")
+            )
 
             if os.path.exists(auth_path):
                 self.logger.info(f"📖 加载登录状态: {auth_path}")
@@ -91,7 +96,6 @@ class AutoWorker(QThread):
             
             # 初始化 POM
             task_page = TaskPage(page)
-            customer_name_resolver = CustomerNameResolver()
             
             # --- 业务流程 ---
             processed_versions = set()  # 记录当前运行周期内已处理过的版本号，防止异常导致的死循环
@@ -148,28 +152,56 @@ class AutoWorker(QThread):
                     "error": "未知错误"
                 }
 
-                # 3.5. 切换任务状态 (新逻辑)
-                self.status_signal.emit("检查并切换任务状态...")
-                task_page.check_and_switch_task_status()
+                try:
+                    # 3.5. 状态必须连续稳定为“进行中”后才进入后续页面。
+                    self.status_signal.emit("检查并稳定切换任务状态...")
+                    task_page.check_and_switch_task_status()
 
-                # 4. 跳转至项目文件区
-                self.status_signal.emit("正在跳转至项目文件区...")
-                task_page.navigate_to_project_files()
-                
-                # 5. 查找并进入版本文件夹
-                self.status_signal.emit(f"查找版本文件夹: {task_page.current_project_version}...")
-                task_page.find_and_click_version_folder()
-                
-                # 6. 进入需求资料文件夹
-                self.status_signal.emit("进入需求资料文件夹...")
-                task_page.enter_demand_materials_folder()
-                
-                # 7. 提取客户英文名
-                self.status_signal.emit("正在提取客户名称...")
-                customer_name = task_page.extract_customer_name()
-                if customer_name:
+                    # 4. 跳转至项目文件区
+                    self.status_signal.emit("正在跳转至项目文件区...")
+                    task_page.navigate_to_project_files()
+
+                    # 5. 查找并进入版本文件夹
+                    self.status_signal.emit(f"查找版本文件夹: {task_page.current_project_version}...")
+                    task_page.find_and_click_version_folder()
+
+                    # 6. 进入需求资料文件夹
+                    self.status_signal.emit("进入需求资料文件夹...")
+                    task_page.enter_demand_materials_folder()
+
+                    # 7. 提取客户英文名
+                    self.status_signal.emit("正在提取客户名称...")
+                    customer_name = task_page.extract_customer_name()
+                except Exception as project_error:
+                    current_project_stat["error"] = str(project_error)
+                    task_stats.append(current_project_stat)
+                    self.logger.error(
+                        f"❌ 项目 {task_page.current_project_version} 处理失败，"
+                        f"已隔离该错误并继续下一个项目: {project_error}"
+                    )
+                    try:
+                        task_page._take_screenshot(
+                            f"error_project_{task_page.current_project_version}"
+                        )
+                        task_page.navigate(target_url)
+                    except Exception as recovery_error:
+                        self.logger.warning(f"恢复到任务主页失败，将在下一轮重新导航: {recovery_error}")
+                    continue
+                customer_name_available = bool(customer_name)
+                if customer_name_available:
                     self.logger.info(f"🎉 成功提取客户名称: {customer_name}")
-                    
+                else:
+                    self.logger.warning(
+                        "未能提取到客户名称，将使用项目版本号创建目录并继续下载。"
+                    )
+                    self.status_signal.emit(
+                        "未识别客户名称，将使用项目版本号创建目录并继续下载..."
+                    )
+
+                # 客户名称只是目录命名信息，不应成为下载的硬前置条件。
+                # 正常 GUI 流程已有保存路径；即使名称为空，create_project_folder
+                # 也会安全地使用“项目N-版本号”作为目录名。
+                if self._can_prepare_download(customer_name, self.save_path):
                     # 8. 创建本地项目文件夹及子结构
                     if self.save_path:
                         self.status_signal.emit("正在创建本地项目文件夹及子结构...")
@@ -228,7 +260,8 @@ class AutoWorker(QThread):
                         
                         # 触发点击下载按钮
                         clicked_count = task_page.download_all_files()
-                        
+                        download_succeeded = False
+
                         if clicked_count > 0:
                             self.status_signal.emit(f"已点击 {clicked_count} 个下载，等待下载完成...")
                             # 使用 file_handler 中的方法，监控 target_download_dir 目录下 .crdownload 文件消失
@@ -240,29 +273,15 @@ class AutoWorker(QThread):
                             new_files = files_after - files_before
                             if is_success and len(new_files) > 0:
                                 self.logger.info(f"✅ 所有需求文件下载成功！新增 {len(new_files)} 个文件")
+                                download_succeeded = True
                                 
-                                # --- 新增: 自动提取客户中文名称并重命名项目文件夹 ---
-                                self.status_signal.emit("正在尝试提取客户中文名称并重命名文件夹...")
+                                # 从规格书首页按客户英文缩写匹配中文名称，并重命名项目文件夹。
+                                self.status_signal.emit("正在从规格书匹配客户中文名称并重命名文件夹...")
                                 new_project_folder = extract_chinese_name_and_rename(project_folder, customer_name)
                                 if new_project_folder != project_folder:
                                     # 如果重命名成功，更新记录的信息
                                     project_folder = new_project_folder
                                     current_project_stat["folder"] = os.path.basename(project_folder)
-                                else:
-                                    self.status_signal.emit("正在查询本地项目汇总表...")
-                                    customer_cn_name = customer_name_resolver.resolve(
-                                        task_page.current_project_version,
-                                        browser_context=context
-                                    )
-                                    if customer_cn_name:
-                                        new_project_folder = rename_project_folder_with_customer_cn(
-                                            project_folder,
-                                            customer_name,
-                                            customer_cn_name
-                                        )
-                                        if new_project_folder != project_folder:
-                                            project_folder = new_project_folder
-                                            current_project_stat["folder"] = os.path.basename(project_folder)
                                 # ----------------------------------------------------
                                 
                                 # --- 自动填充"软件概要设计文档" ---
@@ -288,9 +307,13 @@ class AutoWorker(QThread):
                                 # -----------------------------------------
                             elif not is_success:
                                 self.logger.error("❌ 下载超时，可能部分文件未下载完成。")
+                                current_project_stat["status"] = "失败"
+                                current_project_stat["error"] = "下载超时，可能部分文件未完成"
                             else:
                                 self.logger.error("❌ 下载失败：已点击下载按钮但未检测到新文件，可能没有下载权限。")
                                 self.status_signal.emit("⚠️ 下载失败：未检测到新文件，请检查下载权限")
+                                current_project_stat["status"] = "失败"
+                                current_project_stat["error"] = "已触发下载但未检测到新文件"
                         else:
                             self.logger.warning("⚠️ 未找到任何可下载的文件，当前项目可能无下载权限，跳过此项目。")
                             self.status_signal.emit("⚠️ 无下载权限，跳过当前项目，继续处理后续项目...")
@@ -304,20 +327,33 @@ class AutoWorker(QThread):
                         
                         # 移除监听器防止影响后续操作
                         page.remove_listener("download", handle_download)
+
+                        # 只有实际检测到新增文件才继续更新关联任务状态并标记成功。
+                        if not download_succeeded:
+                            task_stats.append(current_project_stat)
+                            continue
                         
                         # 10. 跳转回主页处理同项目的另一个元素
                         self.status_signal.emit("下载完成，返回主页处理同项目关联元素...")
                         self.logger.info(f"准备返回: {target_url}")
                         task_page.navigate(target_url)
                         
-                        # 重新找到该项目的另一个元素并检查状态
-                        self.logger.info("正在定位同项目的另一个流程元素...")
-                        task_page.find_sibling_element_and_switch_status(
-                            keywords=["低压户储"],
-                            excludes=["激活", "变更1-", "变更2-", "软件需求分析"],
-                            target_date=self.target_date,
-                            project_version=task_page.current_project_version
-                        )
+                        # 分别按“版本号 + 流程标题”确认两个流程，不能只按版本号命中第一个。
+                        self.logger.info("正在逐一确认概要设计流程和软件编码流程状态...")
+                        try:
+                            workflow_statuses = task_page.ensure_project_workflow_statuses(
+                                task_home_url=target_url,
+                                project_version=task_page.current_project_version,
+                            )
+                            self.logger.info(f"✅ 两个项目流程状态确认完成: {workflow_statuses}")
+                        except Exception as sibling_error:
+                            current_project_stat["status"] = "失败"
+                            current_project_stat["error"] = f"关联流程状态切换失败: {sibling_error}"
+                            self.logger.error(
+                                f"❌ 当前项目的关联流程处理失败，但不会影响下一个项目: {sibling_error}"
+                            )
+                            task_stats.append(current_project_stat)
+                            continue
                         
                         # 为了确保最后这个状态请求完全发送并被服务器确认
                         # 我们在进入下一次大循环（重新 navigate 到我的任务）之前增加 2 秒的硬等待
@@ -332,8 +368,8 @@ class AutoWorker(QThread):
                         self.logger.warning("未提供保存路径，跳过文件夹创建与下载。")
                         current_project_stat["error"] = "未提供保存路径"
                 else:
-                    self.logger.warning("未能提取到客户名称，请检查页面结构或文件命名规范。")
-                    current_project_stat["error"] = "未提取到客户名称"
+                    self.logger.warning("未提供保存路径，无法创建目录或执行下载。")
+                    current_project_stat["error"] = "未提供保存路径"
                     
                 # 将当前项目统计结果加入总列表
                 task_stats.append(current_project_stat)
@@ -366,8 +402,6 @@ class AutoWorker(QThread):
                 pass
             self.error_signal.emit(str(e))
         finally:
-            if customer_name_resolver:
-                customer_name_resolver.close()
             if context: context.close()
             if playwright: playwright.stop()
             self.logger.info("🛑 浏览器已关闭")

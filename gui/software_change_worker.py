@@ -19,6 +19,13 @@ class SoftwareChangeWorker(QThread):
     ELEMENT_TIMEOUT_MS = 7000
     # 项目位置弹层会异步请求项目数据，网络较慢时需要更长等待时间。
     PROJECT_PICKER_TIMEOUT_MS = 15000
+    FIRMWARE_COMPILER_ALTERNATES = {
+        "何佳薇": "邱小娟",
+        "邱小娟": "何佳薇",
+    }
+    SOFTWARE_TITLE_SUFFIX = "-软件开发"
+    FIRMWARE_TITLE_SUFFIX = "-固件编译发行"
+    LOCATION_CHANGE_TYPES = ("变更", "TZ变更")
 
     def __init__(
         self,
@@ -28,6 +35,8 @@ class SoftwareChangeWorker(QThread):
         iteration_text,
         project_engineer_name,
         firmware_compiler_name,
+        work_hours,
+        change_reason_text=None,
     ):
         super().__init__()
         self.task_title = task_title
@@ -36,15 +45,42 @@ class SoftwareChangeWorker(QThread):
         self.iteration_text = iteration_text
         self.project_engineer_name = project_engineer_name
         self.firmware_compiler_name = firmware_compiler_name
+        self.work_hours = work_hours
+        self.change_reason_text = (change_reason_text or "").strip()
         self.logger = logging.getLogger("TB_Auto")
         self.config = self._load_config()
 
+    @property
+    def software_task_title(self):
+        return f"{self.task_title}{self.SOFTWARE_TITLE_SUFFIX}"
+
+    @property
+    def firmware_task_title(self):
+        return f"{self.task_title}{self.FIRMWARE_TITLE_SUFFIX}"
+
+    @property
+    def change_reason(self):
+        """从基础标题提取两个流程共用的纯变更原因。"""
+        if self.change_reason_text:
+            return self.change_reason_text
+        reason = self.task_title.strip()
+        for suffix in (self.SOFTWARE_TITLE_SUFFIX, self.FIRMWARE_TITLE_SUFFIX):
+            if reason.endswith(suffix):
+                reason = reason[:-len(suffix)].rstrip()
+                break
+        composed_match = re.match(r"^变更[^-]*-\S+\s+(.+)$", reason)
+        if composed_match:
+            return composed_match.group(1).strip()
+        if "-" in reason:
+            prefix, remainder = reason.split("-", 1)
+            if prefix.strip():
+                reason = remainder.strip()
+        return reason
+
     def _load_config(self):
-        config_path = os.path.join("config", "config.yaml")
-        if not os.path.exists(config_path):
-            return {}
-        with open(config_path, "r", encoding="utf-8") as f:
-            return yaml.safe_load(f) or {}
+        from config.settings import settings
+
+        return settings.config or {}
 
     def _log(self, message):
         self.logger.info(message)
@@ -146,7 +182,11 @@ class SoftwareChangeWorker(QThread):
             "textarea",
         ]
         try:
-            return self._fill_first_visible(page, selectors, self.task_title)
+            result = self._fill_first_visible(
+                page, selectors, self.software_task_title
+            )
+            self._log(f"已填写软件开发任务标题: {self.software_task_title}")
+            return result
         except Exception as exc:
             raise Exception(f"未能定位或填写任务标题输入框: {exc}")
 
@@ -200,9 +240,7 @@ class SoftwareChangeWorker(QThread):
             "7秒内既未找到已选执行人的移除按钮，也未找到“待认领”入口"
         )
 
-    def _fill_assignee_search(self, page, assignee_name=None):
-        assignee_name = assignee_name or self.assignee_name
-        self._click_assignee_picker(page)
+    def _fill_open_assignee_search(self, page, assignee_name):
         selectors = [
             ".next-overlay-wrapper.opened input[placeholder='搜索']",
             ".next-overlay-wrapper.opened input[placeholder*='搜索']",
@@ -214,6 +252,11 @@ class SoftwareChangeWorker(QThread):
             return self._fill_first_visible(page, selectors, assignee_name)
         except Exception as exc:
             raise Exception(f"未能定位或填写人员搜索框: {exc}")
+
+    def _fill_assignee_search(self, page, assignee_name=None):
+        assignee_name = assignee_name or self.assignee_name
+        self._click_assignee_picker(page)
+        return self._fill_open_assignee_search(page, assignee_name)
 
     def _click_assignee_result(self, page, assignee_name=None):
         assignee_name = assignee_name or self.assignee_name
@@ -236,6 +279,44 @@ class SoftwareChangeWorker(QThread):
 
     def _select_current_user_as_assignee(self, page):
         self._select_assignee(page, self.assignee_name)
+
+    def _select_firmware_compiler_with_fallback(self, page):
+        """Select the configured compiler, swapping the two known users on miss."""
+        preferred = self.firmware_compiler_name
+        alternate = self.FIRMWARE_COMPILER_ALTERNATES.get(preferred)
+        try:
+            self._select_assignee(page, preferred)
+            return preferred
+        except Exception as preferred_error:
+            if not alternate:
+                raise
+            preferred_error_text = str(preferred_error)
+            self._log(
+                f"未找到固件编译人员“{preferred}”，正在改为尝试“{alternate}”..."
+            )
+
+        try:
+            # The failed result lookup normally leaves the picker open, so
+            # replace its search text directly. If the picker was closed by a
+            # UI refresh, reopen it once and retry the alternate name.
+            try:
+                self._fill_open_assignee_search(page, alternate)
+            except Exception:
+                try:
+                    page.keyboard.press("Escape")
+                except Exception:
+                    pass
+                self._fill_assignee_search(page, alternate)
+            self._click_assignee_result(page, alternate)
+        except Exception as alternate_error:
+            raise Exception(
+                f"固件编译人员“{preferred}”和备用人员“{alternate}”均未找到: "
+                f"首选错误={preferred_error_text}; 备用错误={alternate_error}"
+            ) from alternate_error
+
+        self.firmware_compiler_name = alternate
+        self._log(f"已改用备用固件编译人员: {alternate}")
+        return alternate
 
     def _click_due_date_picker(self, page):
         empty_date_selectors = [
@@ -947,38 +1028,158 @@ class SoftwareChangeWorker(QThread):
             f"{last_error}"
         )
 
+    @staticmethod
+    def _location_item_value(row_text, field_name):
+        lines = [
+            line.strip()
+            for line in str(row_text or "").splitlines()
+            if line.strip()
+        ]
+        value = " ".join(line for line in lines if line != field_name)
+        # 类型图标/分隔线在部分版本中会被 inner_text 读成“| 变更”。
+        # 这些只是装饰文本，不属于实际字段值。
+        return re.sub(r"^[\s|｜:：·•—-]+", "", value).strip()
+
+    @staticmethod
+    def _close_open_type_menu(page):
+        """只关闭展开的类型菜单，不得误关外层“选择位置”弹层。"""
+        menus = page.locator(
+            ".next-overlay-wrapper.opened:has(li[role='menuitem'])"
+        )
+        for index in range(menus.count()):
+            try:
+                if menus.nth(index).is_visible():
+                    page.keyboard.press("Escape")
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _location_type_row(self, page, timeout=None):
+        timeout = timeout or self.ELEMENT_TIMEOUT_MS
+        return self._first_visible_locator(
+            page,
+            [
+                "div[data-role='popup']:visible "
+                "div[data-role='item']"
+                ":has([class*='title_']:text-is('类型'))",
+                ".dropdown-container[data-role='popup']:visible "
+                "div[data-role='item']"
+                ":has([class*='title_']:text-is('类型'))",
+                ".next-overlay-wrapper:visible "
+                "div[data-role='item']"
+                ":has([class*='title_']:text-is('类型'))",
+            ],
+            timeout,
+        )
+
+    def _verify_location_task_type(self, page, expected="变更"):
+        deadline = time.monotonic() + self.ELEMENT_TIMEOUT_MS / 1000
+        matched_since = None
+        last_value = ""
+        while time.monotonic() < deadline:
+            try:
+                row = self._location_type_row(page, timeout=500)
+                last_value = self._location_item_value(
+                    row.inner_text(timeout=500), "类型"
+                )
+                if last_value == expected:
+                    if matched_since is None:
+                        matched_since = time.monotonic()
+                    elif time.monotonic() - matched_since >= 1.0:
+                        self._log(
+                            f"选择位置中的“类型”已稳定确认为“{expected}”"
+                        )
+                        return True
+                else:
+                    matched_since = None
+            except Exception:
+                matched_since = None
+            page.wait_for_timeout(100)
+        raise RuntimeError(
+            f"选择位置中的“类型”未稳定保持为“{expected}”，"
+            f"当前值: {last_value or '无法读取'}"
+        )
+
     def _ensure_change_task_type(self, page):
-        type_row_selectors = [
-            "div[data-role='item']:has(.title_mjze__detail:has-text('类型'))",
-            "div[data-role='item']:has-text('类型')",
-            "[class*='item_']:has-text('类型')",
-        ]
-        try:
-            type_row = self._first_visible_locator(page, type_row_selectors, self.ELEMENT_TIMEOUT_MS)
-        except Exception as exc:
-            raise Exception(f"未能定位“类型”字段: {exc}")
+        """在选择迭代前，将位置类型设置为“变更”或“TZ变更”。"""
+        allowed_types = self.LOCATION_CHANGE_TYPES
+        last_error = None
+        for attempt in range(1, 4):
+            try:
+                type_row = self._location_type_row(page)
+                current_value = self._location_item_value(
+                    type_row.inner_text(timeout=1000), "类型"
+                )
+                if current_value in allowed_types:
+                    self._log(
+                        f"选择位置中的“类型”当前已是“{current_value}”"
+                    )
+                    self._verify_location_task_type(
+                        page, expected=current_value
+                    )
+                    return True
 
-        try:
-            current_text = type_row.inner_text(timeout=self.ELEMENT_TIMEOUT_MS)
-        except Exception:
-            current_text = ""
+                triggers = type_row.locator("[aria-haspopup='true']")
+                trigger = triggers.first if triggers.count() else type_row
+                trigger.scroll_into_view_if_needed(
+                    timeout=self.ELEMENT_TIMEOUT_MS
+                )
+                trigger.click(timeout=self.ELEMENT_TIMEOUT_MS)
+                self._log(
+                    f"已展开选择位置中的“类型”下拉框"
+                    f"（第 {attempt}/3 次）"
+                )
 
-        if "变更" in current_text:
-            return True
+                option_selectors = []
+                for target_type in allowed_types:
+                    option_selectors.extend(
+                        (
+                            ".next-overlay-wrapper.opened "
+                            "li[role='menuitem']"
+                            f":has([class*='menu-item-text']"
+                            f":text-is('{target_type}'))",
+                            ".next-overlay-wrapper.opened "
+                            "li[role='menuitem']"
+                            f":has([class*='menuitem-text']"
+                            f":text-is('{target_type}'))",
+                            ".next-overlay-wrapper.opened "
+                            "li[role='menuitem']"
+                            f":has(span:text-is('{target_type}'))",
+                        )
+                    )
+                option = self._first_visible_locator(
+                    page, option_selectors, self.ELEMENT_TIMEOUT_MS
+                )
+                selected_type = self._location_item_value(
+                    option.inner_text(timeout=1000), ""
+                )
+                if selected_type not in allowed_types:
+                    raise RuntimeError(
+                        f"类型菜单返回了无法识别的选项“{selected_type}”"
+                    )
+                option.click(timeout=self.ELEMENT_TIMEOUT_MS)
+                self._log(
+                    f"已在类型下拉框中精确选择“{selected_type}”"
+                )
+                self._verify_location_task_type(
+                    page, expected=selected_type
+                )
+                return True
+            except Exception as exc:
+                last_error = exc
+                if attempt < 3:
+                    self._log(
+                        f"位置类型选择未稳定生效: {exc}；"
+                        "清理残留类型菜单后重新定位"
+                    )
+                    self._close_open_type_menu(page)
+                    page.wait_for_timeout(500)
 
-        type_row.click(force=True)
-
-        option_selectors = [
-            ".next-overlay-wrapper.opened li[role='menuitem']:has-text('变更')",
-            ".next-overlay-wrapper.opened [class*='menuitem']:has-text('变更')",
-            ".next-overlay-wrapper.opened [class*='menuitem-text']:has-text('变更')",
-            ".next-overlay-wrapper.opened :text-is('变更')",
-            "li[role='menuitem']:has-text('变更')",
-        ]
-        try:
-            return self._click_first_visible(page, option_selectors)
-        except Exception as exc:
-            raise Exception(f"未能定位或点击包含“变更”的类型选项: {exc}")
+        raise Exception(
+            "未能将选择位置中的“类型”稳定切换为"
+            f"“{'”或“'.join(allowed_types)}”: {last_error}"
+        )
 
     def _select_iteration(self, page):
         iteration_row_selectors = [
@@ -1269,12 +1470,36 @@ class SoftwareChangeWorker(QThread):
                 return False
             page.wait_for_timeout(100)
 
+    @staticmethod
+    def _field_name_candidates(field_name):
+        if isinstance(field_name, (tuple, list)):
+            return tuple(
+                str(name).strip() for name in field_name if str(name).strip()
+            )
+        return (str(field_name).strip(),)
+
     def _custom_field_locator(self, page, field_name):
-        """按左侧字段名精确定位唯一的自定义字段容器。"""
-        selectors = [
-            f"div[data-role='object-field']:has([class*='object-field-name']:text-is('{field_name}'))",
-            f"div[data-role='object-field']:has([data-role='object-field-left']:has-text('{field_name}'))",
-        ]
+        """在当前创建弹窗内按左侧字段名定位，兼容字段改名。"""
+        field_names = self._field_name_candidates(field_name)
+        scope_prefixes = (
+            "div[class*='creator-micro-app-container']:visible ",
+            "div[class*='new-creator-view']:visible ",
+            "section[class*='creator-body']:visible ",
+            "",
+        )
+        selectors = []
+        for scope in scope_prefixes:
+            for name in field_names:
+                selectors.extend(
+                    (
+                        f"{scope}div[data-role='object-field']"
+                        f":has([class*='object-field-name']:text-is('{name}'))",
+                        f"{scope}div[data-role='object-field']"
+                        f":has([data-role='object-field-left']:has-text('{name}'))",
+                        f"{scope}div[data-role='object-field']"
+                        f":has([class*='object-field-left']:has-text('{name}'))",
+                    )
+                )
         return self._first_visible_locator(page, selectors, self.ELEMENT_TIMEOUT_MS)
 
     def _first_visible_within(self, page, root, selectors, timeout):
@@ -1297,6 +1522,7 @@ class SoftwareChangeWorker(QThread):
 
     def _verify_custom_field_value(self, page, field_name, expected_value):
         """字段右侧值连续两秒保持目标内容才算成功，避免异步刷新回默认值。"""
+        field_label = "/".join(self._field_name_candidates(field_name))
         deadline = time.monotonic() + self.ELEMENT_TIMEOUT_MS / 1000
         matched_since = None
         last_text = ""
@@ -1318,7 +1544,7 @@ class SoftwareChangeWorker(QThread):
                         matched_since = time.monotonic()
                     elif time.monotonic() - matched_since >= 2.0:
                         self._log(
-                            f"“{field_name}”已稳定确认为“{expected_value}”"
+                            f"“{field_label}”已稳定确认为“{expected_value}”"
                         )
                         return True
                 else:
@@ -1328,7 +1554,7 @@ class SoftwareChangeWorker(QThread):
             page.wait_for_timeout(100)
 
         raise RuntimeError(
-            f"“{field_name}”未稳定保持为“{expected_value}”，"
+            f"“{field_label}”未稳定保持为“{expected_value}”，"
             f"当前显示: {last_text.strip() or '无法读取'}"
         )
 
@@ -1461,7 +1687,9 @@ class SoftwareChangeWorker(QThread):
                             800,
                         )
                         search_input.fill(engineer_name, timeout=1500)
-                        page.wait_for_timeout(300)
+                        # fill() 已同步触发 input 事件，只做一次短让步后立即校验，
+                        # 不再每轮无条件等待 300ms。
+                        page.wait_for_timeout(50)
                         if (
                             search_input.input_value(timeout=500).strip()
                             == engineer_name
@@ -1504,10 +1732,11 @@ class SoftwareChangeWorker(QThread):
 
     def _select_extended_task_type(self, page, task_type="软件编码&调试"):
         """默认种类相同则跳过；不同时点击当前值并重新选择。"""
+        field_names = ("拓展任务种类", "变更类型")
         last_error = None
         for attempt in range(1, 4):
             try:
-                field = self._custom_field_locator(page, "拓展任务种类")
+                field = self._custom_field_locator(page, field_names)
                 value_areas = field.locator(
                     "[data-role='object-field-right'], [class*='object-field__right']"
                 )
@@ -1517,7 +1746,7 @@ class SoftwareChangeWorker(QThread):
                     self._log(
                         f"拓展任务种类默认值“{current_text}”与目标“{task_type}”一致，跳过修改"
                     )
-                    self._verify_custom_field_value(page, "拓展任务种类", task_type)
+                    self._verify_custom_field_value(page, field_names, task_type)
                     return True
 
                 if current_text and "待添加" not in current_text:
@@ -1569,7 +1798,7 @@ class SoftwareChangeWorker(QThread):
                 )
                 option.click(timeout=self.ELEMENT_TIMEOUT_MS)
                 self._log(f"已点击拓展任务种类: {task_type}")
-                self._verify_custom_field_value(page, "拓展任务种类", task_type)
+                self._verify_custom_field_value(page, field_names, task_type)
                 return True
             except Exception as exc:
                 last_error = exc
@@ -1580,8 +1809,8 @@ class SoftwareChangeWorker(QThread):
 
         raise Exception(f"未能稳定选择拓展任务种类“{task_type}”: {last_error}")
 
-    def _fill_change_reason(self, page, reason="123"):
-        """填写“变更原因”字段；测试阶段使用固定内容。"""
+    def _fill_change_reason(self, page, reason):
+        """填写用户在上位机界面中提供的“变更说明”。"""
         last_error = None
         for attempt in range(1, 4):
             try:
@@ -1901,7 +2130,7 @@ class SoftwareChangeWorker(QThread):
                     800,
                 )
                 search_input.fill(executor_name, timeout=1500)
-                page.wait_for_timeout(300)
+                page.wait_for_timeout(50)
                 if search_input.input_value(timeout=500).strip() == executor_name:
                     break
             except Exception as exc:
@@ -2127,10 +2356,6 @@ class SoftwareChangeWorker(QThread):
                     f"已在 iframe 中填写实际工时 {hours} 小时，工作进展: {progress}"
                 )
 
-                # 给 iframe 内的 React 表单一次状态提交周期；这里不是等待元素
-                # 加载，而是确保最后一个 blur/change 已进入表单校验状态。
-                page.wait_for_timeout(300)
-
                 submit_button = actual_frame.locator(
                     "button[type='submit'][data-role='button']:has-text('提交'), "
                     "button[type='submit']:has-text('提交')"
@@ -2267,7 +2492,9 @@ class SoftwareChangeWorker(QThread):
                 title_input = self._first_visible_locator(page, title_selectors, 500)
                 last_title = title_input.input_value(timeout=500).strip()
 
-                task_type_field = self._custom_field_locator(page, "拓展任务种类")
+                task_type_field = self._custom_field_locator(
+                    page, ("拓展任务种类", "变更类型")
+                )
                 value_areas = task_type_field.locator(
                     "[data-role='object-field-right'], [class*='object-field__right']"
                 )
@@ -2297,8 +2524,11 @@ class SoftwareChangeWorker(QThread):
         while time.monotonic() < deadline:
             title_input = self._first_visible_locator(page, selectors, 500)
             if not title_input.input_value(timeout=500).strip():
-                title_input.fill(self.task_title, timeout=self.ELEMENT_TIMEOUT_MS)
-                self._log(f"已填写编译任务名称: {self.task_title}")
+                title_input.fill(
+                    self.firmware_task_title,
+                    timeout=self.ELEMENT_TIMEOUT_MS,
+                )
+                self._log(f"已填写固件编译任务名称: {self.firmware_task_title}")
                 return True
             page.wait_for_timeout(100)
         raise TimeoutError("编译任务标题输入框未恢复为空，已停止填写以避免覆盖旧任务")
@@ -2308,7 +2538,7 @@ class SoftwareChangeWorker(QThread):
         self._fill_compilation_task_title(page)
 
         self._log(f"正在选择固件编译人员: {self.firmware_compiler_name}")
-        self._select_assignee(page, self.firmware_compiler_name)
+        self._select_firmware_compiler_with_fallback(page)
 
         self._log("正在清理并设置固件编译任务开始时间...")
         self._click_start_date_picker(page)
@@ -2324,8 +2554,8 @@ class SoftwareChangeWorker(QThread):
         self._log("正在选择固件编译任务拓展任务种类: 固件编译发行")
         self._select_extended_task_type(page, "固件编译发行")
 
-        self._log("正在填写固件编译任务变更原因: 软件变更")
-        self._fill_change_reason(page, "软件变更")
+        self._log(f"正在填写固件编译任务变更原因: {self.change_reason}")
+        self._fill_change_reason(page, self.change_reason)
 
         self._log(
             f"正在设置固件编译任务计划工时: 0.3 小时，"
@@ -2344,7 +2574,11 @@ class SoftwareChangeWorker(QThread):
         browser = None
         context = None
         try:
-            auth_path = self.config.get("paths", {}).get("storage_state", "data/auth.json")
+            from config.settings import settings
+
+            auth_path = settings.resolve_path(
+                self.config.get("paths", {}).get("storage_state", "data/auth.json")
+            )
             if not os.path.exists(auth_path):
                 self.error_signal.emit("未找到登录凭证，请先在右上角完成登录")
                 return
@@ -2391,8 +2625,10 @@ class SoftwareChangeWorker(QThread):
             self._log("正在确认选择位置...")
             self._confirm_location_dialog(page)
 
-            self._log("正在检查是否出现公开模式提示...")
-            self._keep_privacy_if_prompted(page, timeout_ms=5000)
+            self._log("正在快速检查是否出现公开模式提示...")
+            # 这是可选弹窗。旧逻辑在弹窗不存在时固定轮询 5 秒，是正常
+            # 创建流程中最明显的无效等待；1.2 秒足以覆盖确认位置后的异步弹出。
+            self._keep_privacy_if_prompted(page, timeout_ms=1200)
 
             self._log("正在检查并清理已有开始时间...")
             self._click_start_date_picker(page)
@@ -2405,14 +2641,14 @@ class SoftwareChangeWorker(QThread):
             self._log("正在选择拓展任务种类: 软件编码&调试")
             self._select_extended_task_type(page, "软件编码&调试")
 
-            self._log("正在填写变更原因: 123")
-            self._fill_change_reason(page, "123")
+            self._log(f"正在填写变更说明: {self.change_reason}")
+            self._fill_change_reason(page, self.change_reason)
 
-            self._log("正在设置计划工时: 0.5 小时")
-            self._set_planned_hours(page, "0.5")
+            self._log(f"正在设置计划工时: {self.work_hours} 小时")
+            self._set_planned_hours(page, self.work_hours)
 
-            self._log("正在填写实际工时: 0.5 小时，工作进展: 已完成")
-            self._set_actual_hours(page, "0.5", "已完成")
+            self._log(f"正在填写实际工时: {self.work_hours} 小时，工作进展: 已完成")
+            self._set_actual_hours(page, self.work_hours, "已完成")
 
             self._complete_and_create_next(page)
             self._wait_next_task_form_ready(page)

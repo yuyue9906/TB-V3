@@ -1,11 +1,38 @@
 app:
-  version: TBTool_V3.01-000
+  version: TB_AutoV4.01
+
 paths:
-  download_dir: D:\project\今日任务
+  download_dir: ""
+  storage_state: data/auth.json
+
 server:
-  url: http://127.0.0.1:5000
+  # Production backend. Telemetry still remains disabled until explicit consent.
+  url: https://47.102.140.22:8443
+
+telemetry:
+  # Privacy-safe default. The first-run dialog records an explicit choice.
+  # The server-issued per-installation token is DPAPI-protected automatically.
+  enabled: false
+  decision: ""
+  notice_version: ""
+  decision_recorded_at: ""
+  consent_version: ""
+  consent_recorded_at: ""
+  # Optional compatibility override; the personal demo server does not require it.
+  token_env: TB_TELEMETRY_TOKEN
+  heartbeat_seconds: 45
+  batch_size: 50
+  max_pending: 5000
+  timeout_seconds: 8
+  legacy_log_upload: false
+  state_dir: data/telemetry
+
 software_change:
-  firmware_compiler: 请填写固件编译人员姓名
-  project_engineer: 请填写项目工程师姓名
+  firmware_compiler: ""
+  project_engineer: ""
+
+upload:
+  reviewer_name: ""
+
 user:
-  name: 请填写当前用户姓名
+  name: null

@@ -13,7 +13,9 @@
 from pages.base_page import BasePage
 from playwright.sync_api import expect
 import os
+import re
 import time
+import unicodedata
 
 class TaskPage(BasePage):
     # 选择器常量管理 (建议使用 data-testid 或 稳定的 class/text)
@@ -29,6 +31,7 @@ class TaskPage(BasePage):
         "project_file_tab_legacy": ".hinted.hint-content.name",
         "elastic_title": ".elastic-title-head",    # 文件列表中的标题元素
         "list_item": ".list-item-display",         # 列表条目容器
+        "download_row": "li.library-list-item.library-list-work", # 文件列表行（悬停后显示操作按钮）
         "download_btn": ".work-download-handler.icon.icon-circle-arrow-down-o", # 下载按钮
         "middle_container": ".middle_D10Q0",       # 任务列表中的中间容器(用于定位兄弟元素)
         "tab_file": "text=附件",
@@ -297,7 +300,7 @@ class TaskPage(BasePage):
                                     break
                             
                             if is_downloaded:
-                                self.logger.info(f"⏭️ 项目已下载，跳过: {version}")
+                                self.logger.info(f"⏭️ 项目本地已存在或本轮已处理，跳过: {version}")
                                 continue
                             
                             self.logger.info(f"✅ 找到新项目: {version} (Time: {time_text})")
@@ -859,7 +862,42 @@ class TaskPage(BasePage):
             self._take_screenshot("error_upload_flow")
             return False
 
-    def check_and_switch_task_status(self):
+    def _current_task_status_text(self, selector):
+        """重新定位并读取状态，避免 SPA 重渲染后复用失效 locator。"""
+        locator = self.page.locator(selector).first
+        locator.wait_for(state="visible", timeout=5000)
+        return locator.inner_text().strip()
+
+    def _wait_task_status_stable(
+        self, selector, expected_status="进行中", stable_ms=3000, timeout_ms=12000
+    ):
+        """只有状态连续保持 stable_ms 才确认成功，短暂切换后回滚不算成功。"""
+        deadline = time.monotonic() + timeout_ms / 1000
+        stable_since = None
+        last_text = ""
+        while time.monotonic() < deadline:
+            try:
+                last_text = self._current_task_status_text(selector)
+            except Exception:
+                stable_since = None
+                self.page.wait_for_timeout(250)
+                continue
+
+            if expected_status in last_text:
+                if stable_since is None:
+                    stable_since = time.monotonic()
+                if (time.monotonic() - stable_since) * 1000 >= stable_ms:
+                    return True
+            else:
+                stable_since = None
+            self.page.wait_for_timeout(250)
+
+        self.logger.warning(
+            f"状态未能连续稳定为“{expected_status}”，最后读取到: '{last_text}'"
+        )
+        return False
+
+    def check_and_switch_task_status(self, max_attempts=3):
         """
         检查并切换任务状态到“进行中”。
         根据用户最新提供的 DOM 结构：
@@ -867,56 +905,54 @@ class TaskPage(BasePage):
         2. 如果是“待启动”，点击它。
         3. 在下拉菜单中点击包含“进行中”的选项。
         """
-        self.logger.info("Checking task status...")
-        try:
-            # 1. 定位状态按钮
-            # 使用包含关键类名的方式定位，避免类名全匹配因为动态 hash 而失败
-            status_btn_selector = ".status-checkbox-taskflow__GOk0__detail, .status-tag-1__M0af__detail"
-            
-            # 先等待元素出现
-            self.page.wait_for_selector(status_btn_selector, state="visible", timeout=10000)
-            status_btn_locator = self.page.locator(status_btn_selector).first
-            
-            status_text = status_btn_locator.inner_text().strip()
-            self.logger.info(f"当前任务状态: {status_text}")
-            
-            if "进行中" in status_text:
-                self.logger.info("任务状态已是“进行中”，无需切换")
-            elif "待启动" in status_text:
-                self.logger.info("任务状态为“待启动”，准备切换...")
-                status_btn_locator.click()
-                
-                # 2. 等待下拉菜单出现
-                self.page.wait_for_timeout(1000) # 给予一定的渲染时间
-                
-                # 3. 定位下拉菜单中的“进行中”选项并点击
-                # 用户提供的下拉框选项类名包含：next-menu-item taskflow-status-label-menu-item__rFnJ__detail
-                dropdown_item_selector = ".next-menu-item:has-text('进行中')"
-                
-                # 确保选项可见后点击
-                self.page.wait_for_selector(dropdown_item_selector, state="visible", timeout=5000)
-                self.page.locator(dropdown_item_selector).first.click()
-                
-                # 4. 关键：等待状态按钮的文本真实变为“进行中”以确保请求成功
-                self.logger.info("等待状态文本刷新...")
-                # 增加一点轮询等待，确保DOM更新
-                for _ in range(10):
-                    self.page.wait_for_timeout(500)
-                    new_text = status_btn_locator.inner_text().strip()
-                    if "进行中" in new_text:
-                        break
-                
-                self.logger.info("✅ 任务状态已成功切换到“进行中”")
-                # 等待网络请求完成
-                self.page.wait_for_load_state("networkidle")
-                # 额外等待1秒，确保后端的异步状态同步完毕，避免马上跳转导致请求被 abort
-                self.page.wait_for_timeout(1000)
-            else:
-                self.logger.info(f"任务当前状态为: {status_text}，暂不处理")
-                
-        except Exception as e:
-            self.logger.error(f"状态切换失败 (可能找不到状态按钮或下拉菜单): {e}")
-            self._take_screenshot("error_switch_task_status")
+        self.logger.info("Checking task status with stable verification...")
+        status_btn_selector = (
+            "[class*='status-checkbox-taskflow'][class*='detail'], "
+            "[class*='status-tag-1'][class*='detail']"
+        )
+        dropdown_item_selector = ".next-menu-item:has-text('进行中')"
+        last_error = None
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                self.page.wait_for_selector(
+                    status_btn_selector, state="visible", timeout=10000
+                )
+                status_text = self._current_task_status_text(status_btn_selector)
+                self.logger.info(
+                    f"第 {attempt}/{max_attempts} 次检查，当前任务状态: {status_text}"
+                )
+
+                if "进行中" not in status_text:
+                    if "待启动" not in status_text:
+                        raise RuntimeError(f"任务状态“{status_text}”不允许切换到“进行中”")
+                    self.page.locator(status_btn_selector).first.click()
+                    self.page.wait_for_selector(
+                        dropdown_item_selector, state="visible", timeout=5000
+                    )
+                    self.page.locator(dropdown_item_selector).first.click()
+
+                if self._wait_task_status_stable(status_btn_selector):
+                    self.logger.info("✅ 任务状态已稳定保持为“进行中”")
+                    return True
+
+                last_error = RuntimeError("状态短暂变为“进行中”后发生回滚")
+                self.logger.warning(
+                    f"第 {attempt} 次状态确认未通过，将重新定位并再次切换"
+                )
+            except Exception as exc:
+                last_error = exc
+                self.logger.warning(
+                    f"第 {attempt}/{max_attempts} 次状态切换失败: {type(exc).__name__}: {exc}"
+                )
+
+            if attempt < max_attempts:
+                self.page.wait_for_timeout(750)
+
+        self._take_screenshot("error_switch_task_status")
+        raise RuntimeError(
+            f"任务状态在 {max_attempts} 次尝试后仍未稳定切换为“进行中”: {last_error}"
+        )
 
     def navigate_to_project_files(self):
         """
@@ -1086,7 +1122,7 @@ class TaskPage(BasePage):
         """
         在项目文件列表里查找匹配版本号的文件夹并点击：
         1. 获取所有 class="elastic-title-head"
-        2. 处理文本：删掉 "（PLM）"，截取 "（PCB" 之前的文本
+        2. 处理文本：兼容全角/半角括号，删掉“(PLM)”，截取“(PCB”之前的文本
         3. 全词匹配 self.current_project_version
         """
         if not hasattr(self, 'current_project_version') or not self.current_project_version:
@@ -1108,25 +1144,53 @@ class TaskPage(BasePage):
 
         for i in range(count):
             title_element = titles.nth(i)
-            original_text = title_element.inner_text().strip()
-            
-            # 逻辑过滤：必须包含 "（PCB"
-            if "（PCB" not in original_text:
+
+            # 完整名称通常保存在标题本身或外层 title-bar 的 data-title/title 中；
+            # inner_text 可能因省略号组件拆成 head/tail，只能作为最后兜底。
+            original_text = ""
+            attribute_sources = [title_element]
+            try:
+                title_container = title_element.locator(
+                    "xpath=ancestor::*[@data-title or @title][1]"
+                )
+                if title_container.count() > 0:
+                    attribute_sources.append(title_container.first)
+            except Exception:
+                pass
+
+            for source in attribute_sources:
+                for attribute in ("data-title", "title"):
+                    try:
+                        original_text = (source.get_attribute(attribute) or "").strip()
+                    except Exception:
+                        original_text = ""
+                    if original_text:
+                        break
+                if original_text:
+                    break
+            if not original_text:
+                original_text = title_element.inner_text().strip()
+
+            # NFKC 会把全角括号转为半角；同时合并 DOM 拆分产生的多余空白。
+            normalized_text = unicodedata.normalize("NFKC", original_text)
+            normalized_text = re.sub(r"\s+", " ", normalized_text).strip()
+            pcb_marker = re.search(r"\(\s*PCB\b", normalized_text, re.IGNORECASE)
+            if not pcb_marker:
+                self.logger.debug(f"跳过非 PCB 文件夹: '{original_text}'")
                 continue
-            
-            # 文本清洗
-            # 1. 如果以 "（PLM）" 开头，去掉它 (假设 "（PLM）" 占用前5个字符或类似描述)
-            cleaned_text = original_text
-            if cleaned_text.startswith("（PLM）"):
-                cleaned_text = cleaned_text[5:].strip()
-            
-            # 2. 保留 "（PCB" 之前的文本
-            cleaned_text = cleaned_text.split("（PCB")[0].strip()
+
+            cleaned_text = normalized_text[:pcb_marker.start()].strip()
+            cleaned_text = re.sub(
+                r"^\(\s*PLM\s*\)\s*", "", cleaned_text, flags=re.IGNORECASE
+            ).strip()
+            expected_version = unicodedata.normalize(
+                "NFKC", str(self.current_project_version)
+            ).strip()
             
             self.logger.info(f"Original: '{original_text}' -> Cleaned: '{cleaned_text}'")
             
             # 3. 与 project_version 进行全词匹配（字符及个数）
-            if cleaned_text == self.current_project_version:
+            if cleaned_text == expected_version:
                 self.logger.info(f"✅ Found exact match: '{cleaned_text}'. Clicking...")
                 # 保存完整原始文本，供后续提取 PCB 号等信息
                 self.current_folder_full_text = original_text
@@ -1227,7 +1291,18 @@ class TaskPage(BasePage):
         count = elements.count()
         for i in range(count):
             element = elements.nth(i)
-            text = element.inner_text().strip()
+            # Teambition 有时会把可见文本截断，但把完整文件名保存在 title/data-title。
+            # 优先读取完整属性，避免日志里只出现“规”等省略后的短文本。
+            text = ""
+            for attribute in ("title", "data-title"):
+                try:
+                    text = (element.get_attribute(attribute) or "").strip()
+                except Exception:
+                    text = ""
+                if text:
+                    break
+            if not text:
+                text = element.inner_text().strip()
             
             # 找到规格确认书
             if ("规格" in text or "确认书" in text or "规" in text) and "回签" not in text:
@@ -1260,7 +1335,10 @@ class TaskPage(BasePage):
                 else:
                     self.logger.warning(f"警告: 未在文本中找到版本号前缀 '{version_prefix}'")
                 
-                break # 找到一个符合条件的就跳出循环
+                # 只有真正提取成功才停止。某个规格书命名不含项目号时，
+                # 继续检查后续候选文件，而不是过早返回 None。
+                if customer_name:
+                    break
 
         if not found_spec:
             self.logger.warning("未找到规格确认书")
@@ -1269,33 +1347,77 @@ class TaskPage(BasePage):
 
     def download_all_files(self):
         """
-        在当前目录下点击所有的下载按钮
+        在当前目录下逐行悬停并点击下载按钮。
+
+        Teambition 的下载操作区默认隐藏，只有悬停文件行才显示。每次点击
+        都必须实际触发 Playwright download 事件才计为成功；DOM 可能在点击后
+        重渲染，因此每轮都会重新获取文件行。
         """
         self.logger.info("准备下载所有文件...")
+        click_errors = []
+        clicked_count = 0
+
+        def click_and_confirm(button, row_number):
+            button.wait_for(state="visible", timeout=5000)
+            with self.page.expect_download(timeout=15000) as download_info:
+                button.click(timeout=5000)
+            download = download_info.value
+            self.logger.info(
+                f"✅ 第 {row_number} 行已触发下载: {download.suggested_filename}"
+            )
+
         try:
-            # 查找所有下载按钮
-            download_btns = self.page.locator(self.SELECTORS["download_btn"])
-            count = download_btns.count()
-            
-            if count == 0:
-                self.logger.warning("未找到任何可下载的文件。")
-                return 0
-                
-            self.logger.info(f"发现 {count} 个下载按钮，开始逐一点击...")
-            
-            # 由于点击下载可能导致 DOM 重新渲染，这里最好从后往前点击，或者重新定位
-            # 但 Playwright 的 click 比较智能，我们尝试直接遍历
-            clicked_count = 0
-            for i in range(count):
-                btn = download_btns.nth(i)
-                # 等待按钮可见再点击，防止被遮挡
-                if btn.is_visible():
-                    btn.click()
-                    clicked_count += 1
-                    self.logger.info(f"已点击第 {clicked_count} 个下载按钮")
-                    # 稍微等待一下，避免请求过于密集
-                    self.page.wait_for_timeout(500)
-            
+            rows = self.page.locator(self.SELECTORS["download_row"])
+            row_count = rows.count()
+
+            if row_count > 0:
+                self.logger.info(f"发现 {row_count} 个文件行，开始逐行悬停并下载...")
+                for index in range(row_count):
+                    try:
+                        # 点击下载可能触发局部重渲染，不能复用旧 row locator。
+                        current_rows = self.page.locator(self.SELECTORS["download_row"])
+                        if index >= current_rows.count():
+                            click_errors.append(f"第 {index + 1} 行在重渲染后已不存在")
+                            continue
+
+                        row = current_rows.nth(index)
+                        row.scroll_into_view_if_needed(timeout=3000)
+                        row.hover(timeout=5000)
+                        self.logger.info(f"已悬停第 {index + 1} 个文件行")
+
+                        buttons = row.locator(self.SELECTORS["download_btn"])
+                        if buttons.count() == 0:
+                            click_errors.append(f"第 {index + 1} 行没有下载按钮节点")
+                            continue
+
+                        click_and_confirm(buttons.first, index + 1)
+                        clicked_count += 1
+                        self.page.wait_for_timeout(500)
+                    except Exception as e:
+                        message = f"第 {index + 1} 行下载失败: {type(e).__name__}: {e}"
+                        click_errors.append(message)
+                        self.logger.warning(message)
+            else:
+                # 兼容旧版文件列表 DOM：没有 library-list-work 行时回退到全局按钮。
+                download_btns = self.page.locator(self.SELECTORS["download_btn"])
+                count = download_btns.count()
+                self.logger.info(f"未识别到新版文件行，发现 {count} 个旧版下载按钮")
+                for index in range(count):
+                    try:
+                        button = self.page.locator(self.SELECTORS["download_btn"]).nth(index)
+                        click_and_confirm(button, index + 1)
+                        clicked_count += 1
+                        self.page.wait_for_timeout(500)
+                    except Exception as e:
+                        message = f"第 {index + 1} 个旧版下载按钮失败: {type(e).__name__}: {e}"
+                        click_errors.append(message)
+                        self.logger.warning(message)
+
+            if clicked_count == 0:
+                details = " | ".join(click_errors[-3:]) if click_errors else "页面中没有下载按钮"
+                self.logger.warning(f"未能触发任何文件下载。最近结果: {details}")
+                self._take_screenshot("error_download_no_event")
+
             return clicked_count
         except Exception as e:
             self.logger.error(f"点击下载按钮时出错: {e}")
@@ -1328,16 +1450,17 @@ class TaskPage(BasePage):
             current_extracted_version = self._extract_version(item_text)
             
             # 全等比较 (Exact Match)
-            if current_extracted_version == project_version:
-                # 检查当前状态：如果不是"待启动"，说明已被手动或其他方式切换过，跳过
-                if "待启动" not in item_text:
-                    # 尝试识别当前实际状态
-                    for status_name in ["进行中", "已完成", "已验收", "已拒绝", "已暂停"]:
-                        if status_name in item_text:
-                            self.logger.info(f"\u2705 找到版本号为 '{project_version}' 的关联元素2，识别到状态已切换为\"{status_name}\"，跳过此步。")
-                            return
-                    self.logger.info(f"\u2705 找到版本号为 '{project_version}' 的关联元素2，状态已非\"待启动\"，跳过此步。")
-                    return
+            keyword_matched = not keywords or any(word in item_text for word in keywords)
+            excluded = any(word in item_text for word in (excludes or []))
+            if current_extracted_version == project_version and keyword_matched and not excluded:
+                # “进行中”也必须进入详情做稳定确认，不能只相信列表瞬时文本。
+                terminal_statuses = ["已完成", "已验收", "已拒绝", "已暂停"]
+                for status_name in terminal_statuses:
+                    if status_name in item_text:
+                        self.logger.info(
+                            f"✅ 关联任务已处于终态“{status_name}”，无需切换。"
+                        )
+                        return True
                 
                 self.logger.info(f"\u2705 精准定位到关联任务元素2 (版本号: {current_extracted_version})！准备点击进入...")
                 
@@ -1348,7 +1471,92 @@ class TaskPage(BasePage):
                 self.check_and_switch_task_status()
                 
                 # 处理完毕后直接退出
-                return
+                return True
                                 
         self._take_screenshot("error_sibling_element_not_found")
         self.logger.warning(f"未能找到版本号为 '{project_version}' 的关联任务元素2。")
+        return False
+
+    def _find_project_workflow_item(self, project_version, include_any, exclude_any=()):
+        """按精确版本号和流程标题定位任务，避免同版本的两个流程互相误命中。"""
+        self.page.wait_for_selector(self.SELECTORS["middle_container"], timeout=20000)
+        items = self.page.locator(self.SELECTORS["middle_container"])
+        for index in range(items.count()):
+            item = items.nth(index)
+            item_text = item.inner_text().strip()
+            if self._extract_version(item_text) != project_version:
+                continue
+            if include_any and not any(keyword in item_text for keyword in include_any):
+                continue
+            if any(keyword in item_text for keyword in exclude_any):
+                continue
+            return item, item_text
+        return None, ""
+
+    def ensure_project_workflow_statuses(self, task_home_url, project_version):
+        """逐一进入概要设计与软件编码任务，稳定切换后回列表再次复核。"""
+        workflows = (
+            ("概要设计流程", ("概要设计", "软件需求分析"), ()),
+            ("软件编码流程", ("软件编码", "编码&调试"), ("概要设计", "软件需求分析")),
+        )
+        results = {}
+
+        for workflow_name, include_any, exclude_any in workflows:
+            last_error = None
+            for attempt in range(1, 3):
+                try:
+                    self.navigate(task_home_url)
+                    item, item_text = self._find_project_workflow_item(
+                        project_version, include_any, exclude_any
+                    )
+                    if item is None:
+                        raise RuntimeError(
+                            f"任务列表未找到版本 {project_version} 的{workflow_name}"
+                        )
+
+                    self.logger.info(
+                        f"第 {attempt}/2 次处理{workflow_name}，列表状态: {item_text}"
+                    )
+                    terminal_status = next(
+                        (
+                            status for status in ("已完成", "已验收", "已拒绝", "已暂停")
+                            if status in item_text
+                        ),
+                        None,
+                    )
+                    if terminal_status:
+                        self.logger.info(
+                            f"{workflow_name}已处于终态“{terminal_status}”，不回退状态"
+                        )
+                        results[workflow_name] = terminal_status
+                        break
+
+                    item.click()
+                    self.page.wait_for_url(re.compile(r".*/task/.*"), timeout=10000)
+                    self.check_and_switch_task_status()
+
+                    # 返回列表再次确认，防止详情页稳定后又被较晚的列表请求覆盖。
+                    self.navigate(task_home_url)
+                    verify_item, verify_text = self._find_project_workflow_item(
+                        project_version, include_any, exclude_any
+                    )
+                    if verify_item is None or "进行中" not in verify_text:
+                        raise RuntimeError(
+                            f"详情页切换后列表复核失败，当前显示: {verify_text or '未找到任务'}"
+                        )
+
+                    self.logger.info(f"✅ {workflow_name}已在详情页和任务列表双重确认“进行中”")
+                    results[workflow_name] = "进行中"
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    self.logger.warning(
+                        f"{workflow_name}第 {attempt}/2 次确认失败: {type(exc).__name__}: {exc}"
+                    )
+                    if attempt < 2:
+                        self.page.wait_for_timeout(1000)
+            else:
+                self._take_screenshot(f"error_{workflow_name}_status")
+                raise RuntimeError(f"{workflow_name}未能稳定切换为“进行中”: {last_error}")
+
+        return results

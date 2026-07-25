@@ -12,6 +12,7 @@
 
 import yaml
 import os
+import sys
 
 class Settings:
     _instance = None
@@ -24,12 +25,49 @@ class Settings:
         return cls._instance
 
     def _load_config(self):
-        config_path = os.path.join("config", "config.yaml")
+        config_path = self._config_path()
+        if not os.path.exists(config_path):
+            self._create_local_config(config_path)
         if os.path.exists(config_path):
             with open(config_path, "r", encoding="utf-8") as f:
-                self._config = yaml.safe_load(f)
+                self._config = yaml.safe_load(f) or {}
         else:
             print(f"Config file not found at {config_path}")
+
+    @staticmethod
+    def _app_base_dir():
+        if getattr(sys, "frozen", False):
+            return os.path.dirname(sys.executable)
+        return os.getcwd()
+
+    def _config_path(self):
+        return os.path.join(self._app_base_dir(), "config", "config.yaml")
+
+    def _create_local_config(self, config_path):
+        """Create per-install configuration from the public, secret-free template."""
+        candidates = [
+            os.path.join(self._app_base_dir(), "config", "config.example.yaml"),
+        ]
+        bundle_dir = getattr(sys, "_MEIPASS", None)
+        if bundle_dir:
+            candidates.append(os.path.join(bundle_dir, "config", "config.example.yaml"))
+
+        template = {}
+        for candidate in candidates:
+            if os.path.exists(candidate):
+                with open(candidate, "r", encoding="utf-8") as f:
+                    template = yaml.safe_load(f) or {}
+                break
+
+        os.makedirs(os.path.dirname(config_path), exist_ok=True)
+        with open(config_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(
+                template,
+                f,
+                allow_unicode=True,
+                default_flow_style=False,
+                sort_keys=False,
+            )
 
     @property
     def config(self):
@@ -55,10 +93,15 @@ class Settings:
         config_node[keys[-1]] = value
         self._save_config()
 
+    def resolve_path(self, value):
+        """Resolve a configured relative path against the application directory."""
+        if not value or os.path.isabs(value):
+            return value
+        return os.path.join(self._app_base_dir(), value)
+
     def _save_config(self):
-        config_path = os.path.join("config", "config.yaml")
-        if not os.path.exists("config"):
-            os.makedirs("config")
+        config_path = self._config_path()
+        os.makedirs(os.path.dirname(config_path), exist_ok=True)
         with open(config_path, "w", encoding="utf-8") as f:
             yaml.dump(self._config, f, allow_unicode=True, default_flow_style=False)
 

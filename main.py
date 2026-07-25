@@ -13,25 +13,58 @@
 import sys
 import os
 import time
+import threading
 import yaml
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
-                               QHBoxLayout, QPushButton, QTextEdit, QLabel, QProgressBar, QDateEdit, 
-                               QFileDialog, QLineEdit, QDialog, QFrame, QScrollArea, QSizePolicy,
-                               QStackedWidget, QMessageBox, QToolButton)
-from PySide6.QtCore import Qt, QDate, QThread, Signal, QEvent, QTimer
-from PySide6.QtGui import QIcon, QFont, QColor, QFontMetrics, QKeySequence, QShortcut, QTextCharFormat
+                               QHBoxLayout, QPushButton, QTextEdit, QLabel, QProgressBar,
+                               QDialog, QFrame, QScrollArea, QSizePolicy,
+                               QStackedWidget, QMessageBox)
+from PySide6.QtCore import Qt, QSize, QThread, Signal, QEvent, QTimer
+from PySide6.QtGui import QIcon, QFont
 from gui.worker import AutoWorker
+from gui.download_widget import DownloadWidget
 from gui.upload_widget import UploadWidget
 from gui.upload_worker import UploadWorker
 from gui.software_change_widget import SoftwareChangeWidget
 from gui.software_change_worker import SoftwareChangeWorker
+from gui.software_change_upload_worker import SoftwareChangeUploadWorker
 from playwright.sync_api import sync_playwright
 from utils.logger import setup_logger, LogSignal, GuiLogHandler
 from gui.update_dialog import UpdateCheckWorker, UpdateDialog
+from utils.backend_client import get_backend_client, reset_backend_client
+from utils.telemetry import classify_activity_step, safe_project_ref
 import logging
 
 # 初始化日志配置
 logger = setup_logger()
+
+
+class CurrentPageStackedWidget(QStackedWidget):
+    """A stack whose hidden pages never contribute to layout sizing."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.currentChanged.connect(self._refresh_current_geometry)
+
+    def _current_hint(self, minimum=False):
+        page = self.currentWidget()
+        if page is None:
+            return super().minimumSizeHint() if minimum else super().sizeHint()
+        hint = page.minimumSizeHint() if minimum else page.sizeHint()
+        frame = self.frameWidth() * 2
+        return hint + QSize(frame, frame)
+
+    def sizeHint(self):
+        return self._current_hint()
+
+    def minimumSizeHint(self):
+        return self._current_hint(minimum=True)
+
+    def _refresh_current_geometry(self, _index=None):
+        page = self.currentWidget()
+        if page is not None:
+            page.updateGeometry()
+        self.updateGeometry()
 
 class TaskResultDialog(QDialog):
     """
@@ -227,38 +260,6 @@ class TaskResultDialog(QDialog):
             self.reject()
         else:
             super().keyPressEvent(event)
-
-class ClickableDateEdit(QDateEdit):
-    """
-    自定义的日期选择组件，支持点击输入框任意位置弹出日历，
-    同时保留原有的键盘输入和事件处理功能。
-    """
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        # 允许通过事件过滤器拦截文本框的点击事件
-        self.lineEdit().installEventFilter(self)
-        self.installEventFilter(self)
-        
-        # 设置鼠标指针为手型，提升可点击区域的感知性
-        self.setCursor(Qt.PointingHandCursor)
-        self.lineEdit().setCursor(Qt.PointingHandCursor)
-
-    def eventFilter(self, obj, event):
-        from PySide6.QtCore import QEvent
-        
-        # 屏蔽滚轮事件，防止用户滚动鼠标改变日期
-        if event.type() == QEvent.Wheel:
-            return True
-            
-        # 如果拦截到的是输入框的鼠标释放事件 (使用 MouseButtonRelease 比 Press 更可靠，因为 Press 可能会被组件内部消费用于获取焦点)
-        if obj == self.lineEdit() and event.type() == QEvent.MouseButtonRelease:
-            # 只有当日历没有弹出时才弹出，避免重复触发或焦点冲突
-            if not self.calendarWidget().isVisible():
-                from PySide6.QtGui import QKeyEvent
-                from PySide6.QtCore import QCoreApplication
-                key_event = QKeyEvent(QEvent.KeyPress, Qt.Key_F4, Qt.NoModifier)
-                QCoreApplication.postEvent(self, key_event)
-        return super().eventFilter(obj, event)
 
 class LoginWorker(QThread):
     """专门处理登录流程的后台线程，避免阻塞主界面"""
@@ -463,7 +464,11 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.upload_workers = []
         self.software_change_worker = None
+        self.software_change_upload_worker = None
         self.login_worker = None
+        self._telemetry = get_backend_client()
+        self._telemetry_operations = {}
+        self._login_terminal = False
         
         self.setup_ui()
         self._sync_login_state_with_auth()
@@ -472,6 +477,52 @@ class MainWindow(QMainWindow):
         # 延迟 3 秒检测升级（不阻塞启动）
         self._update_checker = None
         QTimer.singleShot(3000, self._check_for_update)
+
+    def _report_event(self, event_type, feature, action, status="succeeded", **kwargs):
+        """Best-effort structured telemetry; it must never affect GUI behavior."""
+        try:
+            return self._telemetry.report_event(
+                event_type, feature, action, status, **kwargs
+            )
+        except Exception:
+            return None
+
+    def _report_error(self, error, feature, action, error_code, **kwargs):
+        try:
+            return self._telemetry.report_error(
+                error, feature, action, error_code=error_code, **kwargs
+            )
+        except Exception:
+            return None
+
+    def _operation_started(self, key, event_type, feature, action, **kwargs):
+        self._telemetry_operations[key] = time.monotonic()
+        self._report_event(event_type, feature, action, "started", **kwargs)
+
+    def _operation_finished(self, key, event_type, feature, action, status, **kwargs):
+        started = self._telemetry_operations.pop(key, None)
+        if started is not None:
+            kwargs["duration_ms"] = max(0, int((time.monotonic() - started) * 1000))
+        self._report_event(event_type, feature, action, status, **kwargs)
+
+    def record_pending_operations_cancelled(self):
+        """Close any operation left active when the application exits."""
+        event_map = {
+            "download": ("download_cancelled", "download", "automatic_download"),
+            "software_change": (
+                "software_change_cancelled",
+                "software_change",
+                "create_change_tasks",
+            ),
+            "login": ("login_cancelled", "authentication", "login"),
+        }
+        for key in list(self._telemetry_operations):
+            if key.startswith("upload:"):
+                mapping = ("upload_cancelled", "upload", "automatic_upload")
+            else:
+                mapping = event_map.get(key)
+            if mapping:
+                self._operation_finished(key, *mapping, "cancelled")
 
     def _get_storage_state_path(self):
         from config.settings import settings
@@ -587,7 +638,7 @@ class MainWindow(QMainWindow):
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         main_layout = QVBoxLayout(central_widget)
-        main_layout.setContentsMargins(10, 10, 10, 10)
+        main_layout.setContentsMargins(12, 12, 12, 10)
         main_layout.setSpacing(10)
 
         # 0. 顶部导航栏 (切换下载/上传模式)
@@ -621,8 +672,7 @@ class MainWindow(QMainWindow):
         self.btn_nav_upload.setCheckable(True)
         self.btn_nav_software_change.setCheckable(True)
         
-        # 调试测试模式：默认进入软件变更流程。
-        self.btn_nav_software_change.setChecked(True)
+        self.btn_nav_download.setChecked(True)
         
         nav_layout.addWidget(self.btn_nav_download)
         nav_layout.addWidget(self.btn_nav_upload)
@@ -647,7 +697,12 @@ class MainWindow(QMainWindow):
 
         self.btn_login = QPushButton("� 未登录 (点击登录)")
         self.btn_login.clicked.connect(self.run_login_mode)
+
+        self.btn_privacy = QPushButton("数据与隐私")
+        self.btn_privacy.setToolTip("查看、开启或撤回可选的使用情况上报")
+        self.btn_privacy.clicked.connect(self.open_privacy_preferences)
         
+        nav_layout.addWidget(self.btn_privacy)
         nav_layout.addWidget(self.btn_login)
         
         main_layout.addLayout(nav_layout)
@@ -659,14 +714,14 @@ class MainWindow(QMainWindow):
         line.setStyleSheet("background-color: #dee2e6;")
         main_layout.addWidget(line)
 
-        # 1. 堆叠视图区 (Stacked Widget)
-        self.stacked_widget = QStackedWidget()
-        # 这里的 stretch 设置为 0，让上方控制区保持自己的最小高度，不强行抢占空间
+        # 1. 页面视图区：只让当前页面参与尺寸计算，隐藏页不会撑大主窗口。
+        self.stacked_widget = CurrentPageStackedWidget()
+        self.stacked_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         main_layout.addWidget(self.stacked_widget, stretch=0)
         
         # --- 视图 1: 下载助手 ---
-        self.download_widget = QWidget()
-        self.setup_download_ui(self.download_widget)
+        self.download_widget = DownloadWidget()
+        self.download_widget.start_signal.connect(self.run_automation)
         self.stacked_widget.addWidget(self.download_widget)
         
         # --- 视图 2: 上传助手 ---
@@ -678,8 +733,11 @@ class MainWindow(QMainWindow):
         # --- 视图 3: 软件变更流程 ---
         self.software_change_widget = SoftwareChangeWidget()
         self.software_change_widget.start_signal.connect(self.run_software_change_flow)
+        self.software_change_widget.upload_change_signal.connect(
+            self.run_software_change_upload
+        )
         self.stacked_widget.addWidget(self.software_change_widget)
-        self.stacked_widget.setCurrentIndex(2)
+        self.stacked_widget.setCurrentIndex(0)
         
         # 绑定导航按钮点击事件
         self.btn_nav_download.clicked.connect(lambda: self.switch_mode(0))
@@ -688,7 +746,9 @@ class MainWindow(QMainWindow):
 
         # 2. 全局底部区 (日志与状态栏)
         bottom_layout = QVBoxLayout()
-        bottom_layout.addWidget(QLabel("运行日志:"))
+        log_caption = QLabel("运行日志:")
+        log_caption.setStyleSheet("color: #212529;")
+        bottom_layout.addWidget(log_caption)
         self.log_viewer = QTextEdit()
         self.log_viewer.setReadOnly(True)
         # 将日志框的尺寸策略设置为 Expanding，让它自动填满窗口下方所有的多余空白空间
@@ -707,11 +767,11 @@ class MainWindow(QMainWindow):
         bottom_layout.addWidget(self.log_viewer)
 
         self.status_label = QLabel("就绪")
-        self.status_label.setStyleSheet("color: #666; padding: 5px;")
+        self.status_label.setStyleSheet("padding: 5px; color: #212529;")
 
         self.version_label.setStyleSheet("""
             QLabel {
-                color: #666;
+                color: #212529;
                 background-color: transparent;
                 border: none;
                 border-radius: 4px;
@@ -732,317 +792,55 @@ class MainWindow(QMainWindow):
         # bottom_layout 的 stretch 设置为 1，这意味着当窗口被拉大时，所有的额外空间都分配给日志区域
         main_layout.addLayout(bottom_layout, stretch=1)
 
+    def open_privacy_preferences(self):
+        """Let the user change telemetry consent and apply it immediately."""
+        from gui.telemetry_consent_dialog import edit_privacy_preferences
+
+        decision = edit_privacy_preferences(self)
+        if decision is None:
+            return
+        self._telemetry = reset_backend_client()
+        self._telemetry.start()
+        if decision:
+            QMessageBox.information(
+                self,
+                "数据与隐私",
+                "已开启使用情况上报。之后每次启动都会自动上报，直到你撤回同意。",
+            )
+        else:
+            QMessageBox.information(
+                self,
+                "数据与隐私",
+                "已停止使用情况上报，并清除了本机待发数据和遥测安装凭据。",
+            )
+
     def switch_mode(self, index):
         """切换视图模式"""
+        if not 0 <= index < self.stacked_widget.count():
+            return
         self.stacked_widget.setCurrentIndex(index)
         self.btn_nav_download.setChecked(index == 0)
         self.btn_nav_upload.setChecked(index == 1)
         self.btn_nav_software_change.setChecked(index == 2)
         mode_names = ["下载模式", "上传模式", "软件变更流程"]
+        feature_names = ["download", "upload", "software_change"]
         mode_name = mode_names[index] if 0 <= index < len(mode_names) else "未知模式"
         logger.info(f"🔄 已切换至 {mode_name}")
+        feature_name = feature_names[index] if 0 <= index < len(feature_names) else "unknown"
+        self._report_event(
+            "feature_opened", feature_name, "open_view", "succeeded"
+        )
 
-    def setup_download_ui(self, parent_widget):
-        layout = QVBoxLayout(parent_widget)
-        layout.setContentsMargins(0, 0, 0, 0)
+        # 延后到事件循环刷新布局，不调用 adjustSize，避免切换时窗口跳动。
+        QTimer.singleShot(0, self._refresh_current_page_geometry)
 
-        # 1. 顶部控制区
-        # 使用 QGridLayout 让元素排列更整齐，解决因为之前直接往 QHBoxLayout 里塞导致的高低错位问题
-        from PySide6.QtWidgets import QGridLayout
-        control_layout = QGridLayout()
-        control_layout.setSpacing(15) # 设置网格间距
-        
-        # 第一行：日期选择 和 路径选择 的 Label
-        control_layout.addWidget(QLabel("选择任务日期:"), 0, 0)
-        control_layout.addWidget(QLabel("下载保存路径:"), 0, 1, 1, 2) # 跨两列
-        
-        # 第二行：日期输入框，路径输入框，浏览按钮
-        self.date_picker = ClickableDateEdit()
-        self.date_picker.setCalendarPopup(True)
-        
-        # 获取当前日期并设置
-        current_date = QDate.currentDate()
-        self.date_picker.setDate(current_date)
-        
-        # 1. 锁定年份：限制可选择的日期范围为当前年份的 1月1日 到 12月31日
-        current_year = current_date.year()
-        self.date_picker.setDateRange(QDate(current_year, 1, 1), QDate(current_year, 12, 31))
-        
-        # 自定义日期显示格式，淡化年份或只显示月日
-        self.date_picker.setDisplayFormat("yyyy-MM-dd")
-        
-        self.date_picker.setMinimumHeight(35)
-        
-        # 2. UI 美化：通过 QSS 深度定制 QDateEdit 和弹出的 QCalendarWidget
-        self.date_picker.setStyleSheet("""
-            QDateEdit {
-                border: 1px solid #ced4da;
-                border-radius: 4px;
-                padding: 4px 8px;
-                background-color: #ffffff;
-                color: #495057;
-                font-family: 'Microsoft YaHei';
-                font-size: 13px;
-            }
-            QDateEdit:hover {
-                border: 1px solid #80bdff;
-            }
-            QDateEdit::drop-down {
-                subcontrol-origin: padding;
-                subcontrol-position: top right;
-                width: 24px;
-                border-left-width: 1px;
-                border-left-color: #e9ecef;
-                border-left-style: solid;
-                border-top-right-radius: 3px;
-                border-bottom-right-radius: 3px;
-                background-color: #f8f9fa;
-            }
-            QDateEdit::drop-down:hover {
-                background-color: #e2e6ea;
-            }
-            QDateEdit::down-arrow {
-                image: none; /* 移除默认箭头 */
-                /* 使用纯 CSS 画一个向下的箭头 */
-                border-left: 4px solid transparent;
-                border-right: 4px solid transparent;
-                border-top: 5px solid #6c757d;
-                margin-top: 2px;
-            }
-        """)
-        
-        # 美化日历弹出框
-        calendar = self.date_picker.calendarWidget()
-        calendar.setGridVisible(True)
-        calendar.setStyleSheet("""
-            /* 整体背景与边框（去掉蓝色背景，保持极简） */
-            QCalendarWidget {
-                background: #ffffff;
-                border: 1px solid #d1d5db;
-                border-radius: 6px;
-            }
-            QCalendarWidget QWidget {
-                background: #ffffff;
-            }
-
-            /* 顶部导航条 */
-            QCalendarWidget QWidget#qt_calendar_navigationbar {
-                background: #ffffff;
-                border-bottom: 1px solid #e5e7eb;
-                min-height: 42px;
-            }
-            QCalendarWidget QToolButton {
-                color: #4b5563;
-                background: transparent;
-                border: none;
-                padding: 6px 8px;
-                font-weight: bold;
-                border-radius: 4px;
-            }
-            QCalendarWidget QToolButton:hover {
-                background: #f3f4f6;
-            }
-
-            /* 月份/年份控件 */
-            QCalendarWidget QSpinBox,
-            QCalendarWidget QComboBox {
-                background: #ffffff;
-                border: 1px solid #d1d5db;
-                border-radius: 4px;
-                color: #374151;
-                padding: 2px 6px;
-                min-height: 26px;
-            }
-
-            /* 日历表格与单元格尺寸/字体（放大显示，周几不再被裁切） */
-            QCalendarWidget QTableView {
-                background: #ffffff;
-                font-family: 'Microsoft YaHei';
-                font-size: 15px;
-                outline: 0;
-                gridline-color: #e5e7eb;
-            }
-            QCalendarWidget QTableView::item {
-                min-width: 42px;
-                min-height: 42px;
-                padding: 0px;
-                border: 1px solid rgba(0,0,0,0); /* 去掉默认格子边框 */
-                background: #ffffff;
-                color: #374151;
-            }
-            /* 选中日期（仅单格高亮，去掉大面积蓝色） */
-            QCalendarWidget QTableView::item:selected {
-                background: #6b7280;
-                color: #ffffff;
-                border-radius: 4px;
-            }
-
-            /* 星期表头（显示“周一…周日”，扩大高度与字体） */
-            QCalendarWidget QHeaderView::section {
-                background: #ffffff;
-                color: #6b7280;
-                font-weight: bold;
-                font-size: 14px;
-                border: none;
-                border-bottom: 1px solid #e5e7eb;
-                padding: 8px 0;
-                min-height: 30px;
-            }
-        """)
-        try:
-            weekday_labels = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
-            fm = QFontMetrics(calendar.font())
-            col_w = max(fm.horizontalAdvance(s) for s in weekday_labels) + 18
-            cell = max(44, col_w)
-            min_w = cell * 7 + 24
-            min_h = cell * 7 + 96
-            calendar.setMinimumWidth(min_w)
-            calendar.setMinimumHeight(min_h)
-        except Exception:
-            pass
-
-        try:
-            today = QDate.currentDate()
-            fmt = QTextCharFormat()
-            fmt.setBackground(QColor("#FFF7D6"))  # 柔和高亮色（米黄）
-            fmt.setForeground(QColor("#374151"))
-            fmt.setFontWeight(QFont.Normal)
-            calendar.setDateTextFormat(today, fmt)
-            calendar.setAccessibleDescription(f"aria-current=date; today={today.toString('yyyy-MM-dd')}")
-        except Exception:
-            pass
-
-        try:
-            nav_bar = calendar.findChild(QWidget, "qt_calendar_navigationbar")
-            if nav_bar is not None:
-                btn_today = QToolButton(nav_bar)
-                btn_today.setText("今天")
-                btn_today.setToolTip("返回今天")
-                btn_today.setAccessibleName("返回今天")
-                btn_today.setCursor(Qt.PointingHandCursor)
-                btn_today.setStyleSheet("""
-                    QToolButton {
-                        background: #f3f4f6;
-                        border: 1px solid #d1d5db;
-                        border-radius: 4px;
-                        padding: 4px 8px;
-                        color: #374151;
-                        font-weight: bold;
-                    }
-                    QToolButton:hover {
-                        background: #e5e7eb;
-                    }
-                    QToolButton:disabled {
-                        background: #f9fafb;
-                        color: #9ca3af;
-                        border-color: #e5e7eb;
-                    }
-                """)
-                # 将按钮加入导航条布局的最右侧
-                try:
-                    nav_layout = nav_bar.layout()
-                    if nav_layout is not None:
-                        nav_layout.addWidget(btn_today)
-                except Exception:
-                    pass
-
-                def go_today():
-                    y = today.year()
-                    m = today.month()
-                    calendar.setCurrentPage(y, m)
-                    calendar.setSelectedDate(today)
-                    # 触发 change 事件等
-                    calendar.update()
-                    calendar.setFocus()
-
-                btn_today.clicked.connect(go_today)
-                QShortcut(QKeySequence("Ctrl+T"), calendar, activated=go_today)
-
-                def update_today_button_enabled(y=None, m=None):
-                    try:
-                        y_shown = calendar.yearShown()
-                        m_shown = calendar.monthShown()
-                        btn_today.setEnabled(not (y_shown == today.year() and m_shown == today.month()))
-                    except Exception:
-                        btn_today.setEnabled(True)
-
-                update_today_button_enabled()
-                try:
-                    calendar.currentPageChanged.connect(lambda y, m: update_today_button_enabled(y, m))
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        
-        control_layout.addWidget(self.date_picker, 1, 0)
-        
-        self.path_input = QLineEdit()
-        self.path_input.setPlaceholderText("请选择或输入保存路径...")
-        self.path_input.setMinimumHeight(35)
-        # 尝试从配置加载默认路径
-        from config.settings import settings
-        default_path = settings.get('paths.download_dir', '')
-        if default_path:
-            self.path_input.setText(default_path)
-        control_layout.addWidget(self.path_input, 1, 1)
-        
-        self.btn_select_path = QPushButton("浏览...")
-        self.btn_select_path.setMinimumHeight(35)
-        self.btn_select_path.clicked.connect(self.select_download_path)
-        control_layout.addWidget(self.btn_select_path, 1, 2)
-
-        # 第三行：开始任务按钮 (居中显示)
-        btn_container = QHBoxLayout()
-        btn_container.setContentsMargins(0, 15, 0, 10) # 增加与其他元素的上下间距
-        
-        self.btn_start = QPushButton("▶ 开始自动化下载任务")
-        self.btn_start.setMinimumHeight(64) # 再次增加高度，使其纵向更饱满
-        self.btn_start.setMinimumWidth(320) # 对应增加一点宽度以保持比例
-        self.btn_start.setMaximumWidth(400) # 适当放宽最大限制
-        self.btn_start.setStyleSheet("""
-            QPushButton {
-                background-color: #28a745;
-                color: white;
-                font-family: 'Microsoft YaHei';
-                font-weight: bold;
-                font-size: 20px; /* 字体随高度等比例放大 */
-                border: none;
-                border-radius: 8px;
-                padding: 0px 20px;
-            }
-            QPushButton:hover {
-                background-color: #218838;
-                /* Qt 不支持纯 CSS 的 transform: scale，但可以通过修改 margin 或简单变色来暗示点击 */
-                margin-top: 1px;
-                margin-bottom: -1px;
-            }
-            QPushButton:pressed {
-                background-color: #1e7e34;
-                margin-top: 2px;
-                margin-bottom: -2px;
-            }
-            QPushButton:disabled {
-                background-color: #6c757d;
-            }
-        """)
-        self.btn_start.clicked.connect(self.run_automation)
-        
-        # 利用弹簧实现完美居中
-        btn_container.addStretch()
-        btn_container.addWidget(self.btn_start)
-        btn_container.addStretch()
-        
-        # 将居中的按钮容器添加到网格布局的第三行，跨越所有列
-        control_layout.addLayout(btn_container, 2, 0, 1, 3)
-
-        layout.addLayout(control_layout)
-        
-        # 不再需要局部的 addStretch，因为上层 QStackedWidget 已经取消了垂直霸占
-        # layout.addStretch(1)
-        
-        # 修正：虽然 QStackedWidget 取消了 stretch=1，但 QGridLayout 自身默认会垂直居中或分散对齐。
-        # 我们需要在布局最下方加一个弹簧，把所有控件“顶”上去，消除上方的留白。
-        layout.addStretch(1)
+    def _refresh_current_page_geometry(self):
+        page = self.stacked_widget.currentWidget()
+        if page is not None:
+            page.updateGeometry()
+        self.stacked_widget.updateGeometry()
+        if self.centralWidget() and self.centralWidget().layout():
+            self.centralWidget().layout().activate()
 
     def log(self, message):
         """将日志追加到 GUI"""
@@ -1064,35 +862,6 @@ class MainWindow(QMainWindow):
                         self.btn_login.setText(self._current_greeting_text)
         return super().eventFilter(obj, event)
 
-    def select_download_path(self):
-        """打开文件夹选择对话框"""
-        dir_path = QFileDialog.getExistingDirectory(self, "选择下载保存路径", self.path_input.text() or "")
-        if dir_path:
-            self.path_input.setText(dir_path)
-            self._save_path_to_config(dir_path)
-
-    def _save_path_to_config(self, path):
-        """将选择的路径保存到配置文件中"""
-        try:
-            import yaml
-            config_path = os.path.join("config", "config.yaml")
-            if os.path.exists(config_path):
-                with open(config_path, "r", encoding="utf-8") as f:
-                    config_data = yaml.safe_load(f) or {}
-            else:
-                config_data = {}
-
-            if 'paths' not in config_data:
-                config_data['paths'] = {}
-            
-            config_data['paths']['download_dir'] = path
-
-            with open(config_path, "w", encoding="utf-8") as f:
-                yaml.dump(config_data, f, allow_unicode=True, default_flow_style=False)
-            logger.info(f"✅ 配置已更新 (路径: {path})")
-        except Exception as e:
-            logger.error(f"❌ 配置保存失败: {e}")
-
     def run_automation(self):
         """启动【自动化下载】的工作线程"""
         from config.settings import settings
@@ -1107,24 +876,39 @@ class MainWindow(QMainWindow):
             logger.warning("⚠️ 任务正在运行中，请勿重复点击")
             return
 
-        save_path = self.path_input.text().strip()
+        save_path = self.download_widget.path_input.text().strip()
         if not save_path:
             logger.warning("⚠️ 请先选择或输入下载保存路径！")
             return
             
         # 每次运行前保存当前路径到配置
-        self._save_path_to_config(save_path)
+        self.download_widget.save_path_to_config(save_path)
 
-        logger.info(f"--- 开始执行自动化任务 (日期: {self.date_picker.date().toString('yyyy-MM-dd')}) ---")
+        logger.info(
+            "--- 开始执行自动化任务 "
+            f"(日期: {self.download_widget.date_picker.date().toString('yyyy-MM-dd')}) ---"
+        )
         logger.info(f"📁 下载保存基准路径: {save_path}")
-        self.btn_start.setEnabled(False)
+        self.download_widget.automation_started()
         self.btn_login.setEnabled(False)
         
-        target_date = self.date_picker.date().toPython()
+        target_date = self.download_widget.date_picker.date().toPython()
         self.worker = AutoWorker(target_date=target_date, save_path=save_path)
+        self._operation_started(
+            "download",
+            "download_started",
+            "download",
+            "automatic_download",
+            metadata={"target_date": target_date.isoformat()},
+        )
         
         # 连接信号槽 (去掉了 log_signal，因为已经通过全局 logger 同步)
         self.worker.status_signal.connect(self.status_label.setText)
+        self.worker.status_signal.connect(
+            lambda message, w=self.worker: self.on_worker_step(
+                w, "download", message
+            )
+        )
         # 注意：这里需要指明连接到接受参数的槽函数
         self.worker.finished_signal.connect(self.on_task_finished)
         self.worker.error_signal.connect(self.on_task_error)
@@ -1155,6 +939,7 @@ class MainWindow(QMainWindow):
             except Exception:
                 continue
 
+        worker = None
         try:
             logger.info(f"🚀 初始化上传自动化任务... (工时: {actual_hours}, 审核人: {reviewer_name})")
 
@@ -1163,10 +948,33 @@ class MainWindow(QMainWindow):
                 actual_hours=actual_hours,
                 reviewer_name=reviewer_name,
             )
+            worker._telemetry_key = f"upload:{id(worker)}"
+            worker._telemetry_terminal = False
+            worker._telemetry_item_count = len(items)
+            self._operation_started(
+                worker._telemetry_key,
+                "upload_started",
+                "upload",
+                "automatic_upload",
+                metadata={"item_count": len(items)},
+            )
             self.upload_workers.append(worker)
             worker.status_signal.connect(self.update_status)
+            worker.status_signal.connect(
+                lambda message, w=worker: self.on_worker_step(w, "upload", message)
+            )
             worker.progress_signal.connect(self.upload_widget.update_progress)
+            worker.progress_signal.connect(
+                lambda current, total, w=worker: self.on_upload_progress(
+                    w, current, total
+                )
+            )
             worker.item_status_signal.connect(self.upload_widget.update_item_status)
+            worker.item_status_signal.connect(
+                lambda path, status, error, w=worker: self.on_upload_item_status(
+                    w, path, status, error
+                )
+            )
             worker.ui_release_signal.connect(lambda w=worker: self.on_upload_ui_released(w))
             worker.finished_signal.connect(lambda w=worker: self.on_upload_worker_finished(w))
             worker.error_signal.connect(lambda msg, w=worker: self.on_upload_worker_error(w, msg))
@@ -1174,6 +982,28 @@ class MainWindow(QMainWindow):
             worker.start()
         except Exception as e:
             logger.error(f"❌ 上传任务初始化失败: {e}")
+            if worker is not None and getattr(worker, "_telemetry_key", None):
+                worker._telemetry_terminal = True
+                self._operation_finished(
+                    worker._telemetry_key,
+                    "upload_failed",
+                    "upload",
+                    "automatic_upload",
+                    "failed",
+                    metadata={"item_count": getattr(worker, "_telemetry_item_count", 0)},
+                )
+                try:
+                    if worker in self.upload_workers:
+                        self.upload_workers.remove(worker)
+                except Exception:
+                    pass
+            else:
+                self._report_event(
+                    "upload_failed", "upload", "automatic_upload", "failed"
+                )
+            self._report_error(
+                e, "upload", "initialize", "UPLOAD_INITIALIZATION_FAILED"
+            )
             self.update_status("发生错误，已停止")
             self.upload_widget.btn_upload.setEnabled(True)
 
@@ -1182,10 +1012,27 @@ class MainWindow(QMainWindow):
             worker.ui_released = True
         except Exception:
             pass
+        self._report_event(
+            "upload_manual_review_started",
+            "upload",
+            "manual_review",
+            "in_progress",
+            metadata={"item_count": getattr(worker, "_telemetry_item_count", 0)},
+        )
         self.upload_widget.upload_finished()
         self.update_status("等待人工校验（可继续上传）")
 
     def on_upload_worker_finished(self, worker):
+        if not getattr(worker, "_telemetry_terminal", False):
+            worker._telemetry_terminal = True
+            self._operation_finished(
+                getattr(worker, "_telemetry_key", f"upload:{id(worker)}"),
+                "upload_succeeded",
+                "upload",
+                "automatic_upload",
+                "succeeded",
+                metadata={"item_count": getattr(worker, "_telemetry_item_count", 0)},
+            )
         try:
             if worker in self.upload_workers:
                 self.upload_workers.remove(worker)
@@ -1203,6 +1050,19 @@ class MainWindow(QMainWindow):
 
     def on_upload_worker_error(self, worker, err_msg):
         logger.error(f"❌ 上传过程发生错误: {err_msg}")
+        if not getattr(worker, "_telemetry_terminal", False):
+            worker._telemetry_terminal = True
+            self._operation_finished(
+                getattr(worker, "_telemetry_key", f"upload:{id(worker)}"),
+                "upload_failed",
+                "upload",
+                "automatic_upload",
+                "failed",
+                metadata={"item_count": getattr(worker, "_telemetry_item_count", 0)},
+            )
+        self._report_error(
+            err_msg, "upload", "automatic_upload", "UPLOAD_FAILED"
+        )
 
         try:
             if worker in self.upload_workers:
@@ -1219,6 +1079,59 @@ class MainWindow(QMainWindow):
         if not any((w and w.isRunning()) for w in self.upload_workers):
             self.update_status("发生错误，已停止")
 
+    def on_upload_item_status(self, worker, item_path, status, error_msg=""):
+        status_map = {
+            "uploading": ("upload_item_started", "started"),
+            "success": ("upload_item_succeeded", "succeeded"),
+            "failed": ("upload_item_failed", "failed"),
+        }
+        event_type, normalized = status_map.get(
+            status, ("upload_item_status_changed", "in_progress")
+        )
+        self._report_event(
+            event_type,
+            "upload",
+            "process_item",
+            normalized,
+            project_ref=item_path,
+        )
+        if error_msg:
+            self._report_error(
+                error_msg,
+                "upload",
+                "process_item",
+                "UPLOAD_ITEM_FAILED",
+                metadata={"project_ref": safe_project_ref(item_path)},
+            )
+
+    def on_upload_progress(self, worker, current, total):
+        # Progress is numeric only; UI/log text and file content are not uploaded.
+        previous = getattr(worker, "_telemetry_last_progress", None)
+        marker = (int(current), int(total))
+        if previous == marker:
+            return
+        worker._telemetry_last_progress = marker
+        self._report_event(
+            "upload_progress",
+            "upload",
+            "automatic_upload",
+            "in_progress",
+            metadata={"current_step": marker[0], "total_steps": marker[1]},
+        )
+
+    def on_worker_step(self, worker, feature, message):
+        step = classify_activity_step(feature, message)
+        if getattr(worker, "_telemetry_last_step", None) == step:
+            return
+        worker._telemetry_last_step = step
+        self._report_event(
+            f"{feature}_step",
+            feature,
+            step,
+            "in_progress",
+            metadata={"step": step},
+        )
+
     def run_software_change_flow(
         self,
         task_title,
@@ -1226,6 +1139,8 @@ class MainWindow(QMainWindow):
         iteration_text,
         project_engineer,
         firmware_compiler,
+        work_hours,
+        change_reason_text,
     ):
         """启动【软件变更流程】工作线程"""
         from config.settings import settings
@@ -1247,7 +1162,7 @@ class MainWindow(QMainWindow):
         logger.info(
             f"🚀 初始化软件变更流程... (任务标题: {task_title}, 项目号: {project_number}, "
             f"迭代: {iteration_text}, 执行人: {username}, 项目工程师: {project_engineer}, "
-            f"固件编译人员: {firmware_compiler})"
+            f"固件编译人员: {firmware_compiler}, 工时: {work_hours})"
         )
         self.software_change_widget.automation_started()
         self.btn_login.setEnabled(False)
@@ -1259,26 +1174,179 @@ class MainWindow(QMainWindow):
             iteration_text=iteration_text,
             project_engineer_name=project_engineer,
             firmware_compiler_name=firmware_compiler,
+            work_hours=work_hours,
+            change_reason_text=change_reason_text,
         )
+        self._operation_started(
+            "software_change",
+            "software_change_started",
+            "software_change",
+            "create_change_tasks",
+            project_ref=project_number,
+        )
+        self.software_change_worker._telemetry_project_ref = project_number
         self.software_change_worker.status_signal.connect(self.update_status)
+        self.software_change_worker.status_signal.connect(
+            lambda message, w=self.software_change_worker: self.on_worker_step(
+                w, "software_change", message
+            )
+        )
         self.software_change_worker.finished_signal.connect(self.on_software_change_finished)
         self.software_change_worker.error_signal.connect(self.on_software_change_error)
         self.software_change_worker.start()
 
     def on_software_change_finished(self):
+        project_ref = getattr(
+            self.software_change_worker, "_telemetry_project_ref", ""
+        )
+        self._operation_finished(
+            "software_change",
+            "software_change_succeeded",
+            "software_change",
+            "create_change_tasks",
+            "succeeded",
+            project_ref=project_ref,
+        )
         self.software_change_widget.automation_finished()
         self.btn_login.setEnabled(True)
         self.update_status("就绪")
         logger.info("✅ 软件变更流程结束")
 
     def on_software_change_error(self, err_msg):
+        project_ref = getattr(
+            self.software_change_worker, "_telemetry_project_ref", ""
+        )
+        self._operation_finished(
+            "software_change",
+            "software_change_failed",
+            "software_change",
+            "create_change_tasks",
+            "failed",
+            project_ref=project_ref,
+        )
+        self._report_error(
+            err_msg,
+            "software_change",
+            "create_change_tasks",
+            "SOFTWARE_CHANGE_FAILED",
+            metadata={"project_ref": safe_project_ref(project_ref)},
+        )
         self.software_change_widget.automation_finished()
         self.btn_login.setEnabled(True)
         self.update_status("软件变更流程出错")
         logger.error(f"❌ 软件变更流程发生错误: {err_msg}")
 
+    def run_software_change_upload(self, file_paths, reviewer_name):
+        """启动“上传变更文件”工作线程。"""
+        if not self._has_valid_login_state():
+            QMessageBox.warning(self, "未登录", "请先点击右上角进行账号登录！")
+            self._sync_login_state_with_auth()
+            self.update_login_status()
+            return
+
+        worker = self.software_change_upload_worker
+        if worker and worker.isRunning():
+            logger.warning("⚠️ 上传变更文件流程正在运行中，请勿重复点击")
+            return
+
+        logger.info(
+            f"🚀 初始化上传变更文件流程... "
+            f"(文档数: {len(file_paths)}, 审核人: {reviewer_name})"
+        )
+        self.software_change_widget.change_upload_started()
+        self.btn_login.setEnabled(False)
+
+        worker = SoftwareChangeUploadWorker(
+            file_paths=file_paths,
+            reviewer_name=reviewer_name,
+        )
+        self.software_change_upload_worker = worker
+        worker.status_signal.connect(self.update_status)
+        worker.ui_release_signal.connect(
+            self.on_software_change_upload_ui_released
+        )
+        worker.finished_signal.connect(
+            self.on_software_change_upload_finished
+        )
+        worker.error_signal.connect(
+            self.on_software_change_upload_error
+        )
+        worker.warning_signal.connect(
+            self.on_software_change_upload_warning
+        )
+        worker.start()
+
+    def on_software_change_upload_ui_released(self):
+        worker = self.software_change_upload_worker
+        if worker:
+            worker.ui_released = True
+        self.software_change_widget.change_upload_finished()
+        self.btn_login.setEnabled(True)
+        self.update_status("上传变更文件完成，请检查浏览器")
+
+    def on_software_change_upload_finished(self):
+        worker = self.software_change_upload_worker
+        if not worker or not getattr(worker, "ui_released", False):
+            self.software_change_widget.change_upload_finished()
+            self.btn_login.setEnabled(True)
+        self.update_status("就绪")
+        logger.info("✅ 上传变更文件流程结束")
+
+    def on_software_change_upload_error(self, err_msg):
+        self.software_change_widget.change_upload_finished()
+        self.btn_login.setEnabled(True)
+        self.update_status("上传变更文件出错")
+        logger.error(f"❌ 上传变更文件流程发生错误: {err_msg}")
+
+    def on_software_change_upload_warning(self, warning_msg):
+        logger.warning(f"⚠️ 上传变更文件提示: {warning_msg}")
+        QMessageBox.warning(self, "部分文档未处理", warning_msg)
+
     def on_task_finished(self, task_stats=None):
-        self.btn_start.setEnabled(True)
+        stats = task_stats or []
+        counts = {"succeeded": 0, "failed": 0, "skipped": 0, "cancelled": 0}
+        for stat in stats:
+            raw_status = str(stat.get("status", "")).strip()
+            if raw_status in {"成功", "success", "succeeded"}:
+                normalized = "succeeded"
+            elif raw_status in {"跳过", "skipped"}:
+                normalized = "skipped"
+            elif raw_status in {"取消", "cancelled", "canceled"}:
+                normalized = "cancelled"
+            else:
+                normalized = "failed"
+            counts[normalized] += 1
+            project_value = stat.get("version") or stat.get("folder") or ""
+            self._report_event(
+                f"download_item_{normalized}",
+                "download",
+                "process_project",
+                normalized,
+                project_ref=project_value,
+            )
+            if normalized == "failed" and stat.get("error"):
+                self._report_error(
+                    stat.get("error"),
+                    "download",
+                    "process_project",
+                    "DOWNLOAD_ITEM_FAILED",
+                    metadata={"project_ref": safe_project_ref(project_value)},
+                )
+        if counts["failed"] == 0:
+            completion_status = "succeeded"
+        elif counts["succeeded"] or counts["skipped"]:
+            completion_status = "partial"
+        else:
+            completion_status = "failed"
+        self._operation_finished(
+            "download",
+            "download_completed",
+            "download",
+            "automatic_download",
+            completion_status,
+            metadata={"total": len(stats), **counts},
+        )
+        self.download_widget.automation_finished()
         self.btn_login.setEnabled(True)
         self.status_label.setText("任务完成")
         logger.info("✨ 任务圆满结束")
@@ -1289,7 +1357,17 @@ class MainWindow(QMainWindow):
             dialog.exec()
 
     def on_task_error(self, err_msg):
-        self.btn_start.setEnabled(True)
+        self._operation_finished(
+            "download",
+            "download_failed",
+            "download",
+            "automatic_download",
+            "failed",
+        )
+        self._report_error(
+            err_msg, "download", "automatic_download", "DOWNLOAD_FAILED"
+        )
+        self.download_widget.automation_finished()
         self.btn_login.setEnabled(True)
         self.status_label.setText("任务出错")
         logger.error(f"错误详情: {err_msg}")
@@ -1308,8 +1386,15 @@ class MainWindow(QMainWindow):
             )
             
             if reply == QMessageBox.Yes:
+                self._report_event(
+                    "logout", "authentication", "logout", "succeeded"
+                )
                 # 清空配置中的用户名
                 settings.set('user.name', None)
+                try:
+                    self._telemetry.switch_user("unknown", restart_session=False)
+                except Exception:
+                    pass
                 
                 # 删除本地的 cookie 文件
                 auth_path = self._get_storage_state_path()
@@ -1332,6 +1417,10 @@ class MainWindow(QMainWindow):
             return
             
         logger.info("🚀 正在启动登录模式...")
+        self._login_terminal = False
+        self._operation_started(
+            "login", "login_started", "authentication", "login"
+        )
         self.update_status("正在启动登录模式...")
         self.btn_login.setEnabled(False)
         
@@ -1350,32 +1439,102 @@ class MainWindow(QMainWindow):
         from config.settings import settings
         if username == "__LOGGED_IN__":
             settings.set('user.name', "已登录")
-            logger.info("✅ 登录成功（未获取到用户名）")
         else:
             settings.set('user.name', username)
+        resolved_username = settings.get('user.name', "unknown") or "unknown"
+        try:
+            self._telemetry.switch_user(resolved_username, restart_session=True)
+        except Exception:
+            pass
+        if username == "__LOGGED_IN__":
+            logger.info("✅ 登录成功（未获取到用户名）")
+        else:
             logger.info(f"✅ 成功抓取到用户名: {username}")
+        self._login_terminal = True
+        self._operation_finished(
+            "login",
+            "login_succeeded",
+            "authentication",
+            "login",
+            "succeeded",
+        )
         self.update_login_status()
 
     def on_login_error(self, err_msg):
+        self._login_terminal = True
+        self._operation_finished(
+            "login", "login_failed", "authentication", "login", "failed"
+        )
+        self._report_error(
+            err_msg, "authentication", "login", "LOGIN_FAILED"
+        )
         logger.error(f"❌ 登录模式发生错误: {err_msg}")
         self.update_status("登录模式发生错误")
 
     def on_login_finished(self):
+        if not self._login_terminal and "login" in self._telemetry_operations:
+            self._operation_finished(
+                "login",
+                "login_cancelled",
+                "authentication",
+                "login",
+                "cancelled",
+            )
         self.btn_login.setEnabled(True)
         self.update_status("就绪")
         logger.info("✅ 登录流程结束")
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    from gui.telemetry_consent_dialog import prompt_for_first_run
+
+    prompt_for_first_run()
     window = MainWindow()
     window.show()
 
-    # 初始化后台服务器客户端（启动异步日志上报线程）
-    from utils.backend_client import get_backend_client
+    # Start the persistent telemetry session after login state reconciliation.
     _backend = get_backend_client()
+    _backend.start()
+
+    _original_excepthook = sys.excepthook
+
+    def _report_unhandled_exception(exc_type, exc_value, exc_tb):
+        if not issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
+            try:
+                _backend.report_error(
+                    exc_value,
+                    "app",
+                    "unhandled_exception",
+                    error_code="UNHANDLED_EXCEPTION",
+                )
+            except Exception:
+                pass
+        _original_excepthook(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = _report_unhandled_exception
+
+    if hasattr(threading, "excepthook"):
+        _original_threading_excepthook = threading.excepthook
+
+        def _report_unhandled_thread_exception(args):
+            if not issubclass(args.exc_type, (KeyboardInterrupt, SystemExit)):
+                try:
+                    _backend.report_error(
+                        args.exc_value,
+                        "app",
+                        "background_thread",
+                        error_code="UNHANDLED_THREAD_EXCEPTION",
+                        metadata={"thread_name": getattr(args.thread, "name", "")},
+                    )
+                except Exception:
+                    pass
+            _original_threading_excepthook(args)
+
+        threading.excepthook = _report_unhandled_thread_exception
+
     logger.info("应用启动完成")
 
     exit_code = app.exec()
-    # 优雅关闭：等待日志队列发送完毕
-    _backend.shutdown()
+    window.record_pending_operations_cancelled()
+    _backend.shutdown(reason="normal_exit")
     sys.exit(exit_code)

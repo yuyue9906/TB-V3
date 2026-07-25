@@ -34,11 +34,9 @@ class UploadWorker(QThread):
         self.status_signal.emit(message)
 
     def _load_config(self):
-        config_path = os.path.join("config", "config.yaml")
-        if not os.path.exists(config_path):
-            return {}
-        with open(config_path, "r", encoding="utf-8") as f:
-            return yaml.safe_load(f)
+        from config.settings import settings
+
+        return settings.config or {}
 
     def run(self):
         self._log_with_time("🚀 上传线程启动...")
@@ -47,7 +45,11 @@ class UploadWorker(QThread):
         browser = None
         try:
             playwright = sync_playwright().start()
-            auth_path = self.config.get('paths', {}).get('storage_state', "data/auth.json")
+            from config.settings import settings
+
+            auth_path = settings.resolve_path(
+                self.config.get('paths', {}).get('storage_state', "data/auth.json")
+            )
 
             if os.path.exists(auth_path):
                 browser = playwright.chromium.launch(headless=False)
@@ -176,6 +178,9 @@ class UploadWorker(QThread):
                             self._log_with_time(f"✅ 详情页确认成功: {task_page.page.url}")
                         except:
                             self._log_with_time("⚠️ 警告：URL 未能在预期时间内完全跳转，尝试继续执行后续步骤...")
+
+                        self._log_with_time("1.3.1 正在切换并稳定确认概要设计任务状态...")
+                        task_page.check_and_switch_task_status()
                         
                         
                         # 1.4 执行核心自动化流
@@ -232,6 +237,9 @@ class UploadWorker(QThread):
                             self._log_with_time(f"✅ 详情页确认成功: {task_page.page.url}")
                         except:
                             self._log_with_time("⚠️ 警告：URL 未能在预期时间内完全跳转，尝试继续执行后续步骤...")
+
+                        self._log_with_time("2.3.1 正在切换并稳定确认软件编码任务状态...")
+                        task_page.check_and_switch_task_status()
                             
                         
                         # 2.4 执行核心流
@@ -290,7 +298,8 @@ class UploadWorker(QThread):
                         task_page._take_screenshot(f"error_{safe_version}_{int(time.time())}")
                     except:
                         pass
-                    raise e # 向上传递
+                    self._log_with_time("⚠️ 已隔离当前项目错误，继续处理下一个上传项目")
+                    continue
 
             self._log_with_time("✨ 所有上传任务圆满结束")
             self.finished_signal.emit()

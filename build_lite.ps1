@@ -5,16 +5,16 @@ $python = "python"
 $pipIndexUrl = "https://pypi.tuna.tsinghua.edu.cn/simple"
 $pipTrustedHost = "pypi.tuna.tsinghua.edu.cn"
 $playwrightDownloadHost = "https://npmmirror.com/mirrors/playwright"
-$app_version = "TBTool_V3.01-000"
-if (Test-Path "config\config.yaml") {
-    $cfg_raw = Get-Content "config\config.yaml" -Raw -Encoding UTF8
+$app_version = "TB_AutoV4.01"
+if (Test-Path "config\config.example.yaml") {
+    $cfg_raw = Get-Content "config\config.example.yaml" -Raw -Encoding UTF8
     if ($cfg_raw -match "(?m)^\s*version\s*:\s*(.+)$") {
         $app_version = $Matches[1].Trim()
     }
 }
 $app_name = ($app_version -replace "[^A-Za-z0-9._-]", "_")
 if (!$app_name) {
-    $app_name = "TBTool_V3.01-000"
+    $app_name = "TB_AutoV4.01"
 }
 
 function Invoke-CheckedCommand {
@@ -81,10 +81,11 @@ $pyinstaller_args = @(
     "--hidden-import", "win32com.client",
     "--hidden-import", "pythoncom",
     "--hidden-import", "pywintypes",
+    "--hidden-import", "win32crypt",
     "--hidden-import", "PIL",
     "--hidden-import", "PIL.Image",
     "--hidden-import", "PIL.ImageGrab",
-    "--add-data", "config\\config.yaml;config",
+    "--add-data", "config\\config.example.yaml;config",
     "--clean",
     "main.py"
 )
@@ -98,7 +99,7 @@ $config_path = "$dist_path\config"
 if (!(Test-Path $config_path)) {
     New-Item -ItemType Directory -Path $config_path | Out-Null
 }
-Copy-Item -Path "config\config.yaml" -Destination "$config_path\" -Force
+Copy-Item -Path "config\config.example.yaml" -Destination "$config_path\" -Force
 
 $browsers_path = "$dist_path\_internal\playwright\driver\package\.local-browsers"
 if (!(Test-Path $browsers_path)) {
@@ -148,5 +149,33 @@ $zip_path = "dist\$app_name.zip"
 if (Test-Path $zip_path) {
     Remove-Item -Path $zip_path -Force
 }
-Compress-Archive -Path "$dist_path\*" -DestinationPath $zip_path -Force
+
+# Older releases used their version (or the original product name) as the EXE
+# name. Their updater searches the package for that exact current EXE name.
+# Add temporary compatibility aliases only to the upgrade ZIP so those clients
+# can enter V4. The colleague-facing release folder remains clean.
+$compat_exe_names = @(
+    "TB_Auto_Assistant_Lite.exe",
+    "TBTool_V3.01-000.exe",
+    "TBTool_V3.02-000.exe",
+    "V4.00-000.exe"
+)
+$primary_exe = Join-Path $dist_path "$app_name.exe"
+$compat_exe_paths = @()
+try {
+    foreach ($compat_exe_name in $compat_exe_names) {
+        if ($compat_exe_name -ne "$app_name.exe") {
+            $compat_exe_path = Join-Path $dist_path $compat_exe_name
+            Copy-Item -LiteralPath $primary_exe -Destination $compat_exe_path -Force
+            $compat_exe_paths += $compat_exe_path
+        }
+    }
+    Compress-Archive -Path "$dist_path\*" -DestinationPath $zip_path -Force
+} finally {
+    foreach ($compat_exe_path in $compat_exe_paths) {
+        if (Test-Path -LiteralPath $compat_exe_path) {
+            Remove-Item -LiteralPath $compat_exe_path -Force
+        }
+    }
+}
 Write-Host "Release package created: $zip_path"
