@@ -117,6 +117,36 @@ class SoftwareChangeTitleTests(unittest.TestCase):
             ANY, expected="TZ变更"
         )
 
+    def test_project_result_matching_accepts_number_at_start_or_end(self):
+        rank = SoftwareChangeWorker._project_item_match_rank
+
+        self.assertEqual(rank("41945-P16S200A-低压户储", "41945"), 0)
+        self.assertEqual(rank("低压户储-P16S200A-41945", "41945"), 1)
+        self.assertIsNone(rank("低压户储-P16S200A-141945", "41945"))
+        self.assertIsNone(rank("低压户储-P16S200A-419456", "41945"))
+
+    def test_project_result_matching_skips_disabled_or_hidden_items(self):
+        candidate = Mock()
+        candidate.is_enabled.return_value = True
+        candidate.get_attribute.side_effect = lambda name: {
+            "aria-disabled": "true",
+            "aria-hidden": "true",
+            "class": "next-menu-item next-disabled",
+        }.get(name)
+
+        self.assertTrue(
+            SoftwareChangeWorker._project_candidate_is_disabled(candidate)
+        )
+
+        candidate.get_attribute.side_effect = lambda name: {
+            "aria-disabled": None,
+            "aria-hidden": None,
+            "class": "next-menu-item",
+        }.get(name)
+        self.assertFalse(
+            SoftwareChangeWorker._project_candidate_is_disabled(candidate)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

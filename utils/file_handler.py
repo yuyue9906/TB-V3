@@ -372,6 +372,109 @@ def _extract_customer_name_from_ocr_result(result, customer_abbr: str):
             return found
     return None
 
+
+def _find_merged_range(worksheet, row: int, column: int):
+    """返回包含指定单元格的合并区域；未合并时返回 None。"""
+    for merged_range in worksheet.merged_cells.ranges:
+        if (
+            merged_range.min_row <= row <= merged_range.max_row
+            and merged_range.min_col <= column <= merged_range.max_col
+        ):
+            return merged_range
+    return None
+
+
+def fill_customer_chinese_name_to_svn_table(
+    project_folder: str,
+    chinese_name: str,
+) -> bool:
+    """将客户中文名写入输出文件中的 SVN 路径表。"""
+    chinese_name = (chinese_name or "").strip()
+    output_dir = os.path.join(project_folder, "输出文件")
+    if not chinese_name or not os.path.isdir(output_dir):
+        return False
+
+    candidates = sorted(
+        os.path.join(output_dir, file_name)
+        for file_name in os.listdir(output_dir)
+        if file_name.lower().endswith(".xlsx")
+        and "SVN路径" in file_name
+        and not file_name.startswith("~$")
+    )
+    if not candidates:
+        logger.warning("⚠️ 输出文件中未找到 SVN 路径表，无法填写客户中文名。")
+        return False
+
+    try:
+        from openpyxl import load_workbook
+    except ImportError:
+        logger.warning("⚠️ openpyxl 未安装，无法填写 SVN 路径表。")
+        return False
+
+    for workbook_path in candidates:
+        try:
+            workbook = load_workbook(workbook_path)
+            target_cell = None
+
+            for worksheet in workbook.worksheets:
+                for row in worksheet.iter_rows():
+                    for cell in row:
+                        label = re.sub(r"[\s:：]", "", str(cell.value or ""))
+                        if label != "客户中文名":
+                            continue
+
+                        label_range = _find_merged_range(
+                            worksheet, cell.row, cell.column
+                        )
+                        target_column = (
+                            label_range.max_col + 1
+                            if label_range is not None
+                            else cell.column + 1
+                        )
+                        target_range = _find_merged_range(
+                            worksheet, cell.row, target_column
+                        )
+                        if target_range is not None:
+                            target_cell = worksheet.cell(
+                                row=target_range.min_row,
+                                column=target_range.min_col,
+                            )
+                        else:
+                            target_cell = worksheet.cell(
+                                row=cell.row,
+                                column=target_column,
+                            )
+                        break
+                    if target_cell is not None:
+                        break
+                if target_cell is not None:
+                    break
+
+            if target_cell is None:
+                workbook.close()
+                logger.warning(
+                    f"⚠️ SVN 路径表中未找到“客户中文名”字段: "
+                    f"{os.path.basename(workbook_path)}"
+                )
+                continue
+
+            target_cell.value = chinese_name
+            workbook.save(workbook_path)
+            workbook.close()
+            logger.info(
+                f"✅ 已填写 SVN 路径表客户中文名: "
+                f"{os.path.basename(workbook_path)} -> {chinese_name}"
+            )
+            return True
+        except Exception as e:
+            logger.warning(
+                f"⚠️ 填写 SVN 路径表失败 "
+                f"({os.path.basename(workbook_path)}): {e}"
+            )
+
+    return False
+
+
 def extract_chinese_name_and_rename(project_folder: str, customer_abbr: str) -> str:
     """
     在项目文件夹的“输入文件”目录中，扫描符合条件的 PDF 文件，
@@ -451,6 +554,12 @@ def extract_chinese_name_and_rename(project_folder: str, customer_abbr: str) -> 
     if found_chinese_name:
         logger.info(f"🎉 成功匹配到客户中文名称: {found_chinese_name}")
         logger.info(f"✅ OCR提取成功：缩写='{customer_abbr_letters}' -> 中文名='{found_chinese_name}'")
+
+        # 中文名识别成功后，同步填写输出文件中的 SVN 路径表。
+        fill_customer_chinese_name_to_svn_table(
+            project_folder,
+            found_chinese_name,
+        )
         
         # 4. 重命名项目文件夹
         base_path = os.path.dirname(project_folder)

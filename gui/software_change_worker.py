@@ -863,6 +863,44 @@ class SoftwareChangeWorker(QThread):
             f"{detail}"
         )
 
+    @staticmethod
+    def _project_item_match_rank(item_text, search_text):
+        """
+        返回项目候选项的匹配优先级。
+
+        0 表示项目号位于名称开头；1 表示项目号作为独立数字片段出现在
+        名称其他位置。使用数字边界可兼容“客户-型号-41945”一类名称，
+        同时避免把 41945 误匹配到 141945 或 419456。
+        """
+        item_text = str(item_text or "").strip()
+        search_text = str(search_text or "").strip()
+        if not item_text or not search_text:
+            return None
+
+        project_number_pattern = re.compile(
+            rf"(?<!\d){re.escape(search_text)}(?!\d)"
+        )
+        match = project_number_pattern.search(item_text)
+        if match is None:
+            return None
+        return 0 if match.start() == 0 else 1
+
+    @staticmethod
+    def _project_candidate_is_disabled(candidate):
+        """识别 Teambition 中不可点击、隐藏或正在退出的项目候选项。"""
+        try:
+            if not candidate.is_enabled():
+                return True
+            if candidate.get_attribute("aria-disabled") == "true":
+                return True
+            if candidate.get_attribute("aria-hidden") == "true":
+                return True
+            class_name = candidate.get_attribute("class") or ""
+            return "next-disabled" in class_name.split()
+        except Exception:
+            # 候选项在异步刷新时已失效，按不可点击处理并在下一轮重新定位。
+            return True
+
     def _click_project_search_result(self, page):
         search_text = self._project_search_text()
         selectors = [
@@ -874,11 +912,15 @@ class SoftwareChangeWorker(QThread):
         stable_key = None
         stable_since = None
         last_visible_texts = []
+        last_disabled_matches = []
+        last_click_error = None
 
         while time.monotonic() < deadline:
             matched_result = None
+            matched_rank = None
             current_key = None
             visible_texts = []
+            disabled_matches = []
 
             for selector in selectors:
                 try:
@@ -890,28 +932,37 @@ class SoftwareChangeWorker(QThread):
                         item_text = (candidate.text_content(timeout=500) or "").strip()
                         if item_text:
                             visible_texts.append(item_text)
-                        # Teambition 项目名以项目号开头。严格检查开头可避免
-                        # 在异步刷新期间误点旧列表中的相邻项目。
-                        if not item_text.startswith(search_text):
+                        match_rank = self._project_item_match_rank(
+                            item_text, search_text
+                        )
+                        if match_rank is None:
+                            continue
+                        if self._project_candidate_is_disabled(candidate):
+                            disabled_matches.append(item_text)
                             continue
                         box = candidate.bounding_box()
                         if not box:
                             continue
-                        matched_result = candidate
-                        current_key = (
-                            selector,
-                            index,
-                            item_text,
-                            round(box["x"]),
-                            round(box["y"]),
-                        )
-                        break
+                        if matched_rank is None or match_rank < matched_rank:
+                            matched_result = candidate
+                            matched_rank = match_rank
+                            current_key = (
+                                selector,
+                                index,
+                                item_text,
+                                match_rank,
+                                round(box["x"]),
+                                round(box["y"]),
+                            )
+                        if matched_rank == 0:
+                            break
                 except Exception:
                     continue
-                if matched_result is not None:
+                if matched_rank == 0:
                     break
 
             last_visible_texts = visible_texts or last_visible_texts
+            last_disabled_matches = disabled_matches or last_disabled_matches
             if matched_result is None:
                 stable_key = None
                 stable_since = None
@@ -919,8 +970,32 @@ class SoftwareChangeWorker(QThread):
                 stable_key = current_key
                 stable_since = time.monotonic()
             elif time.monotonic() - stable_since >= 0.5:
-                matched_result.click(timeout=self.ELEMENT_TIMEOUT_MS)
-                self._log(f"已点击稳定的项目搜索结果: {current_key[2]}")
+                # 点击前再次确认 actionability，避免稳定等待期间 React 将
+                # 原候选项替换成 disabled/aria-hidden 的过渡节点。
+                if self._project_candidate_is_disabled(matched_result):
+                    stable_key = None
+                    stable_since = None
+                    page.wait_for_timeout(100)
+                    continue
+                try:
+                    matched_result.click(timeout=self.ELEMENT_TIMEOUT_MS)
+                except Exception as exc:
+                    # 异步重绘导致节点失效时，在当前下拉框内重新获取候选项，
+                    # 不立即关闭外层弹层并从头重试整个流程。
+                    last_click_error = exc
+                    stable_key = None
+                    stable_since = None
+                    page.wait_for_timeout(100)
+                    continue
+                match_mode = (
+                    "项目号位于名称开头"
+                    if current_key[3] == 0
+                    else "项目号为名称中的独立片段"
+                )
+                self._log(
+                    f"已点击稳定的项目搜索结果: {current_key[2]}"
+                    f"（{match_mode}）"
+                )
 
                 close_deadline = time.monotonic() + self.ELEMENT_TIMEOUT_MS / 1000
                 closed_since = None
@@ -939,8 +1014,10 @@ class SoftwareChangeWorker(QThread):
             page.wait_for_timeout(100)
 
         raise Exception(
-            f"未找到以项目号“{search_text}”开头的稳定搜索结果；"
-            f"当前可见选项: {last_visible_texts or '无'}"
+            f"未找到包含独立项目号“{search_text}”的可点击稳定搜索结果；"
+            f"当前可见选项: {last_visible_texts or '无'}；"
+            f"已跳过禁用项: {last_disabled_matches or '无'}；"
+            f"最后点击错误: {last_click_error or '无'}"
         )
 
     def _verify_selected_project(self, page, expected_project_number):

@@ -1,0 +1,1539 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Teambition 自动化助手 - UI 预览</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+      color: #212529;
+      background: #d9dee4;
+      font-size: 13px;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { width: 100%; min-width: 900px; min-height: 630px; margin: 0; }
+    body {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 0 20px;
+      overflow: auto;
+      transition: background-color .2s ease;
+    }
+
+    button, input, select { font: inherit; }
+    button { cursor: pointer; }
+
+    .window {
+      width: 900px;
+      height: 630px;
+      overflow: hidden;
+      background: #f4f4f4;
+      border: 1px solid #c9cfd5;
+      border-radius: 7px;
+      box-shadow: 0 12px 34px rgba(20, 30, 45, .20);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .titlebar {
+      height: 31px;
+      flex: 0 0 31px;
+      display: flex;
+      align-items: center;
+      background: #e9f6fb;
+      color: #111;
+      user-select: none;
+    }
+
+    .app-icon {
+      width: 16px;
+      height: 16px;
+      margin: 0 7px;
+      display: grid;
+      place-items: center;
+      color: #198754;
+      border: 1px solid #9aa7af;
+      background: #fff;
+      font-size: 10px;
+      line-height: 1;
+    }
+
+    .titlebar-title { font-size: 12px; }
+    .window-controls { margin-left: auto; display: flex; height: 100%; }
+    .window-control {
+      width: 46px;
+      border: 0;
+      background: transparent;
+      color: #111;
+      font-size: 16px;
+      line-height: 1;
+    }
+    .window-control:hover { background: #dce9ee; }
+    .window-control.close:hover { color: #fff; background: #c42b1c; }
+
+    .app-body {
+      height: 599px;
+      padding: 10px 12px 9px;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .nav {
+      height: 51px;
+      flex: 0 0 51px;
+      display: flex;
+      align-items: flex-start;
+      border-bottom: 1px solid #d8dde2;
+    }
+
+    .nav-tabs { display: flex; align-self: stretch; gap: 10px; }
+    .nav-tab {
+      position: relative;
+      min-width: 112px;
+      height: 39px;
+      padding: 8px 16px 9px;
+      border: 0;
+      border-bottom: 3px solid transparent;
+      background: transparent;
+      color: #6c757d;
+      font-weight: 700;
+      font-size: 14px;
+    }
+    .nav-tab:hover { color: #0d6efd; }
+    .nav-tab.active {
+      color: #0d6efd;
+      border-bottom-color: #0d6efd;
+    }
+    .nav-icon {
+      display: inline-block;
+      min-width: 17px;
+      margin-right: 5px;
+      color: #499df2;
+      font-size: 14px;
+    }
+
+    .nav-actions {
+      margin-left: auto;
+      padding-top: 7px;
+      display: flex;
+      gap: 12px;
+      align-items: center;
+    }
+
+    .plain-button {
+      height: 25px;
+      padding: 2px 10px;
+      border: 1px solid #d5dae0;
+      border-radius: 4px;
+      background: #fff;
+      color: #212529;
+    }
+    .plain-button:hover { background: #f1f3f5; }
+    .login-button {
+      color: #0d6efd;
+      border-color: #b6d7ff;
+      font-weight: 700;
+      padding-inline: 14px;
+    }
+
+    .screen {
+      display: none;
+      flex: 0 0 auto;
+      padding-top: 11px;
+    }
+    .screen.active { display: block; }
+    #download-screen { height: 139px; }
+    #upload-screen { height: 275px; }
+    #change-screen { height: 389px; padding-top: 11px; }
+
+    .field-label {
+      display: block;
+      color: #212529;
+      line-height: 18px;
+      white-space: nowrap;
+    }
+    .required { color: #dc3545; }
+
+    .control {
+      height: 34px;
+      min-width: 0;
+      border: 1px solid #ced4da;
+      border-radius: 4px;
+      padding: 5px 9px;
+      background: #fff;
+      color: #212529;
+      outline: 0;
+    }
+    .control::placeholder { color: #868e96; }
+    .control:focus { border-color: #80bdff; }
+    select.control { padding: 3px 7px; }
+
+    .download-grid {
+      display: grid;
+      grid-template-columns: 192px 1fr 79px;
+      column-gap: 15px;
+      row-gap: 6px;
+      align-items: end;
+    }
+    .download-grid .path-label { grid-column: 2 / 4; }
+    .download-grid .control { width: 100%; height: 35px; }
+    .browse-button {
+      height: 32px;
+      border: 1px solid #e3e5e8;
+      border-radius: 5px;
+      background: #fff;
+    }
+    .download-action { margin-top: 15px; text-align: right; }
+
+    .primary-button,
+    .success-button {
+      height: 38px;
+      padding: 0 16px;
+      border: 0;
+      border-radius: 6px;
+      color: #fff;
+      font-weight: 700;
+      font-size: 14px;
+    }
+    .primary-button { background: #0d6efd; }
+    .primary-button:hover { background: #0b5ed7; }
+    .success-button { background: #198754; }
+    .success-button:hover { background: #157347; }
+    .download-start { min-width: 210px; background: #28a745; }
+    .download-start:hover { background: #218838; }
+    button:disabled { background: #6c757d !important; cursor: default; }
+
+    .drop-zone {
+      border: 2px dashed #aeb9c4;
+      border-radius: 8px;
+      background: #f8f9fa;
+      color: #6c757d;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      line-height: 19px;
+      white-space: pre-line;
+      cursor: pointer;
+      user-select: none;
+    }
+    .drop-zone:hover,
+    .drop-zone.dragging {
+      border-color: #0d6efd;
+      background: #e9ecef;
+    }
+    .drop-zone.ready { border-color: #198754; }
+
+    .upload-drop { height: 123px; }
+    .upload-bottom {
+      margin-top: 15px;
+      display: grid;
+      grid-template-columns: 1fr 200px;
+      gap: 15px;
+      align-items: end;
+    }
+    .progress {
+      height: 48px;
+      position: relative;
+      overflow: hidden;
+      border: 1px solid #ced4da;
+      border-radius: 6px;
+      background: #f8f9fa;
+      font-size: 14px;
+      font-weight: 700;
+    }
+    .progress-fill {
+      width: 0;
+      height: 100%;
+      background: #0d6efd;
+      transition: width .25s ease;
+    }
+    .progress-text {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      color: #000;
+    }
+    .upload-controls { display: grid; gap: 5px; }
+    .compact-row {
+      display: grid;
+      grid-template-columns: 76px 1fr;
+      gap: 5px;
+      align-items: center;
+    }
+    .compact-row label {
+      text-align: right;
+      color: #d9534f;
+      font-weight: 700;
+    }
+    .compact-row .control { height: 28px; padding: 3px 8px; }
+    .upload-start { height: 48px; font-size: 16px; }
+
+    .change-form {
+      display: grid;
+      grid-template-columns: 84px 1fr 104px 1fr;
+      column-gap: 12px;
+      row-gap: 9px;
+      align-items: center;
+    }
+    .change-form > .field-label { text-align: right; }
+    .title-row {
+      grid-column: 2 / 5;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .title-row .control { width: 100%; }
+    .title-preview {
+      grid-column: 2 / 5;
+      min-height: 35px;
+      font-size: 12px;
+      line-height: 14px;
+    }
+    .preview-caption { font-weight: 700; color: #212529; }
+    .software-preview { color: #0d6efd; }
+    .firmware-preview { color: #198754; }
+    .change-action {
+      margin-top: 12px;
+      text-align: right;
+    }
+    .change-start { min-width: 176px; }
+    .section-divider {
+      margin-top: 10px;
+      border: 0;
+      border-top: 1px solid #dee2e6;
+    }
+    .section-title {
+      margin: 10px 0 11px;
+      font-weight: 700;
+      font-size: 13px;
+    }
+    .change-upload {
+      display: grid;
+      grid-template-columns: 1fr 220px;
+      gap: 12px;
+      align-items: stretch;
+    }
+    .change-drop { height: 105px; }
+    .change-upload-controls {
+      display: grid;
+      grid-template-rows: 34px 28px 38px;
+      gap: 6px;
+    }
+    .change-reviewer {
+      display: grid;
+      grid-template-columns: 63px 1fr;
+      gap: 6px;
+      align-items: center;
+    }
+    .change-reviewer label { text-align: right; }
+    .small-button {
+      border: 1px solid #d5dae0;
+      border-radius: 4px;
+      background: #fff;
+      color: #212529;
+    }
+    .small-button:hover { background: #f1f3f5; }
+
+    .log-section {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    .log-caption {
+      height: 25px;
+      flex: 0 0 25px;
+      display: flex;
+      align-items: center;
+    }
+    .log-view {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow: auto;
+      padding: 8px 12px;
+      border: 1px solid #dee2e6;
+      border-radius: 4px;
+      background: #f8f9fa;
+      color: #212529;
+      font-family: Consolas, "Microsoft YaHei", monospace;
+      font-size: 13px;
+      line-height: 18px;
+      white-space: pre-wrap;
+    }
+    .statusbar {
+      height: 35px;
+      flex: 0 0 35px;
+      display: flex;
+      align-items: flex-end;
+      padding: 0 8px 2px;
+      color: #212529;
+    }
+    .statusbar .version { margin-left: auto; }
+
+    .modal-layer {
+      position: fixed;
+      inset: 0;
+      display: none;
+      place-items: center;
+      background: rgba(0, 0, 0, .30);
+      z-index: 10;
+    }
+    .modal-layer.open { display: grid; }
+    .modal {
+      width: 390px;
+      padding: 18px;
+      border: 1px solid #cfd5db;
+      border-radius: 7px;
+      background: #fff;
+      box-shadow: 0 16px 45px rgba(0, 0, 0, .22);
+    }
+    .modal h2 { margin: 0 0 12px; font-size: 16px; }
+    .modal p { margin: 0; color: #5f6872; line-height: 1.7; }
+    .modal-actions { margin-top: 18px; text-align: right; }
+
+    .preview-badge {
+      position: fixed;
+      right: 12px;
+      bottom: 10px;
+      padding: 3px 7px;
+      border-radius: 4px;
+      background: rgba(52, 58, 64, .80);
+      color: #fff;
+      font-size: 11px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity .2s;
+    }
+    .preview-badge.show { opacity: 1; }
+    .hidden-input { display: none; }
+
+    .theme-toolbar {
+      width: 900px;
+      min-height: 54px;
+      padding: 8px 10px;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      border: 1px solid #cbd2d9;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, .96);
+      box-shadow: 0 5px 18px rgba(31, 41, 55, .12);
+      color: #343a40;
+    }
+    .theme-toolbar-copy {
+      width: 152px;
+      flex: 0 0 152px;
+      line-height: 16px;
+    }
+    .theme-toolbar-copy strong { display: block; font-size: 13px; }
+    .theme-toolbar-copy small { color: #7b8490; font-size: 11px; }
+    .theme-options {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 5px;
+      flex: 1;
+    }
+    .theme-option {
+      height: 34px;
+      padding: 0 7px;
+      border: 1px solid #d6dbe1;
+      border-radius: 6px;
+      background: #f8f9fa;
+      color: #46505a;
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .theme-option:hover { border-color: #8dbcf5; background: #f2f7fd; }
+    .theme-option.active {
+      border-color: #0d6efd;
+      background: #eaf3ff;
+      color: #0d6efd;
+      font-weight: 700;
+      box-shadow: 0 0 0 2px rgba(13, 110, 253, .10);
+    }
+    .theme-reset {
+      width: 54px;
+      height: 34px;
+      border: 1px solid #d6dbe1;
+      border-radius: 6px;
+      background: #fff;
+      color: #646e78;
+      font-size: 12px;
+    }
+
+    /* 方案 2：现代专业蓝 */
+    body[data-theme="modern"] { background: #dfe7f2; }
+    body[data-theme="modern"] .window {
+      border-color: #b8c7d9;
+      border-radius: 12px;
+      background: #f7f9fc;
+      box-shadow: 0 18px 44px rgba(40, 64, 96, .24);
+    }
+    body[data-theme="modern"] .titlebar { background: #f7fbff; }
+    body[data-theme="modern"] .app-body { background: #f7f9fc; }
+    body[data-theme="modern"] .nav {
+      padding: 5px 7px;
+      align-items: flex-start;
+      border: 1px solid #dce6f2;
+      border-radius: 9px;
+      background: #fff;
+    }
+    body[data-theme="modern"] .nav-tabs { gap: 4px; }
+    body[data-theme="modern"] .nav-tab {
+      height: 38px;
+      border: 0;
+      border-radius: 7px;
+    }
+    body[data-theme="modern"] .nav-tab.active {
+      border: 0;
+      color: #075dcc;
+      background: #eaf3ff;
+      box-shadow: inset 0 0 0 1px #cfe3ff;
+    }
+    body[data-theme="modern"] .nav-actions { padding-top: 1px; }
+    body[data-theme="modern"] .control,
+    body[data-theme="modern"] .plain-button,
+    body[data-theme="modern"] .browse-button,
+    body[data-theme="modern"] .small-button {
+      border-color: #cdd8e5;
+      box-shadow: 0 1px 2px rgba(31, 50, 75, .04);
+    }
+    body[data-theme="modern"] .drop-zone {
+      border-color: #9db2c8;
+      background: #f9fbfd;
+    }
+    body[data-theme="modern"] .log-view {
+      border-color: #d3deea;
+      background: #f4f8fc;
+      color: #26384d;
+    }
+    body[data-theme="modern"] .primary-button,
+    body[data-theme="modern"] .success-button {
+      box-shadow: 0 4px 10px rgba(13, 110, 253, .18);
+    }
+
+    /* 方案 3：紧凑高效型 */
+    body[data-theme="compact"] { background: #cfd4da; }
+    body[data-theme="compact"] .window { border-radius: 3px; box-shadow: 0 8px 20px rgba(0, 0, 0, .17); }
+    body[data-theme="compact"] .app-body { padding: 7px 10px 6px; }
+    body[data-theme="compact"] .nav { height: 43px; flex-basis: 43px; }
+    body[data-theme="compact"] .nav-tab {
+      min-width: 105px;
+      height: 33px;
+      padding: 5px 11px 6px;
+      font-size: 13px;
+    }
+    body[data-theme="compact"] .nav-actions { padding-top: 3px; gap: 7px; }
+    body[data-theme="compact"] .plain-button { height: 24px; }
+    body[data-theme="compact"] #download-screen { height: 121px; padding-top: 8px; }
+    body[data-theme="compact"] #upload-screen { height: 249px; padding-top: 8px; }
+    body[data-theme="compact"] #change-screen { height: 359px; padding-top: 8px; }
+    body[data-theme="compact"] .download-grid { row-gap: 3px; }
+    body[data-theme="compact"] .download-action { margin-top: 10px; }
+    body[data-theme="compact"] .upload-drop { height: 108px; }
+    body[data-theme="compact"] .upload-bottom { margin-top: 9px; }
+    body[data-theme="compact"] .change-form { row-gap: 5px; }
+    body[data-theme="compact"] .control { height: 31px; padding-block: 3px; }
+    body[data-theme="compact"] .title-preview { min-height: 32px; line-height: 13px; }
+    body[data-theme="compact"] .change-action { margin-top: 6px; }
+    body[data-theme="compact"] .section-divider { margin-top: 6px; }
+    body[data-theme="compact"] .section-title { margin: 6px 0 6px; }
+    body[data-theme="compact"] .change-drop { height: 88px; }
+    body[data-theme="compact"] .change-upload-controls {
+      grid-template-rows: 31px 24px 33px;
+      gap: 4px;
+    }
+    body[data-theme="compact"] .log-caption { height: 22px; flex-basis: 22px; }
+    body[data-theme="compact"] .statusbar { height: 29px; flex-basis: 29px; }
+
+    /* 方案 4：柔和轻盈型 */
+    body[data-theme="soft"] { background: #e7ecea; }
+    body[data-theme="soft"] .window {
+      border-color: #c9d8d3;
+      border-radius: 15px;
+      background: #f7faf9;
+      box-shadow: 0 18px 45px rgba(58, 84, 76, .18);
+    }
+    body[data-theme="soft"] .titlebar { background: #edf7f4; }
+    body[data-theme="soft"] .app-body { background: #f7faf9; }
+    body[data-theme="soft"] .nav { border-bottom-color: #d7e4df; }
+    body[data-theme="soft"] .nav-tab { border-radius: 10px 10px 0 0; }
+    body[data-theme="soft"] .nav-tab:hover { background: #edf7f4; color: #247a65; }
+    body[data-theme="soft"] .nav-tab.active {
+      color: #247a65;
+      border-bottom-color: #36a489;
+      background: #edf7f4;
+    }
+    body[data-theme="soft"] .nav-icon { color: #4da58f; }
+    body[data-theme="soft"] .control,
+    body[data-theme="soft"] .plain-button,
+    body[data-theme="soft"] .browse-button,
+    body[data-theme="soft"] .small-button {
+      border-color: #cddbd6;
+      border-radius: 8px;
+      background: #fff;
+    }
+    body[data-theme="soft"] .control:focus { border-color: #5bb39d; box-shadow: 0 0 0 3px rgba(91, 179, 157, .12); }
+    body[data-theme="soft"] .drop-zone {
+      border-color: #aabfb8;
+      border-radius: 12px;
+      background: #f4f8f7;
+    }
+    body[data-theme="soft"] .primary-button { background: #4a86d9; border-radius: 9px; }
+    body[data-theme="soft"] .success-button,
+    body[data-theme="soft"] .download-start { background: #3b9b78; border-radius: 9px; }
+    body[data-theme="soft"] .log-view {
+      border-color: #d6e1dd;
+      border-radius: 9px;
+      background: #f2f6f5;
+      color: #344842;
+    }
+
+    /* 方案 5：深色工作台 */
+    body[data-theme="dark"] { background: #111722; color: #d9e1eb; }
+    body[data-theme="dark"] .theme-toolbar {
+      border-color: #343f50;
+      background: #1d2531;
+      color: #edf2f7;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, .35);
+    }
+    body[data-theme="dark"] .theme-toolbar-copy small { color: #96a3b3; }
+    body[data-theme="dark"] .theme-option,
+    body[data-theme="dark"] .theme-reset {
+      border-color: #3b4657;
+      background: #252f3d;
+      color: #bec9d6;
+    }
+    body[data-theme="dark"] .theme-option:hover { border-color: #548bd6; background: #29384c; }
+    body[data-theme="dark"] .theme-option.active {
+      border-color: #55a0ff;
+      background: #17365d;
+      color: #8fc3ff;
+      box-shadow: 0 0 0 2px rgba(85, 160, 255, .12);
+    }
+    body[data-theme="dark"] .window {
+      border-color: #354052;
+      background: #1c2430;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, .45);
+    }
+    body[data-theme="dark"] .titlebar { background: #202a37; color: #e7edf5; }
+    body[data-theme="dark"] .app-body { background: #1c2430; color: #d9e1eb; }
+    body[data-theme="dark"] .app-icon { border-color: #596575; background: #2a3543; color: #75d5b1; }
+    body[data-theme="dark"] .window-control { color: #d9e1eb; }
+    body[data-theme="dark"] .window-control:hover { background: #303c4b; }
+    body[data-theme="dark"] .nav { border-bottom-color: #364253; }
+    body[data-theme="dark"] .nav-tab { color: #9ba8b8; }
+    body[data-theme="dark"] .nav-tab:hover { color: #7cb7ff; background: #202c3c; }
+    body[data-theme="dark"] .nav-tab.active { color: #69adff; border-bottom-color: #348cff; }
+    body[data-theme="dark"] .nav-icon { color: #69adff; }
+    body[data-theme="dark"] .field-label,
+    body[data-theme="dark"] .preview-caption,
+    body[data-theme="dark"] .section-title { color: #d9e1eb; }
+    body[data-theme="dark"] .control {
+      border-color: #465468;
+      background: #252f3d;
+      color: #edf2f7;
+    }
+    body[data-theme="dark"] .control::placeholder { color: #7f8b9b; }
+    body[data-theme="dark"] .control:focus { border-color: #55a0ff; box-shadow: 0 0 0 3px rgba(85, 160, 255, .13); }
+    body[data-theme="dark"] select.control { color-scheme: dark; }
+    body[data-theme="dark"] .plain-button,
+    body[data-theme="dark"] .browse-button,
+    body[data-theme="dark"] .small-button {
+      border-color: #465468;
+      background: #273241;
+      color: #e4eaf1;
+    }
+    body[data-theme="dark"] .plain-button:hover,
+    body[data-theme="dark"] .browse-button:hover,
+    body[data-theme="dark"] .small-button:hover { background: #324052; }
+    body[data-theme="dark"] .login-button { color: #80baff; border-color: #3c6697; }
+    body[data-theme="dark"] .drop-zone {
+      border-color: #59687a;
+      background: #202936;
+      color: #aeb9c6;
+    }
+    body[data-theme="dark"] .drop-zone:hover,
+    body[data-theme="dark"] .drop-zone.dragging { border-color: #55a0ff; background: #26374b; }
+    body[data-theme="dark"] .drop-zone.ready { border-color: #41b883; }
+    body[data-theme="dark"] .progress {
+      border-color: #465468;
+      background: #252f3d;
+    }
+    body[data-theme="dark"] .progress-text { color: #eef3f8; }
+    body[data-theme="dark"] .section-divider { border-top-color: #354253; }
+    body[data-theme="dark"] .software-preview { color: #75b7ff; }
+    body[data-theme="dark"] .firmware-preview { color: #62d2a5; }
+    body[data-theme="dark"] .log-view {
+      border-color: #3b4656;
+      background: #141b24;
+      color: #c9d7e6;
+    }
+    body[data-theme="dark"] .statusbar { color: #c6d0dc; }
+    body[data-theme="dark"] .modal {
+      border-color: #465468;
+      background: #222d3a;
+      color: #e7edf5;
+    }
+    body[data-theme="dark"] .modal p { color: #aeb9c6; }
+
+    /* 第二轮：真正改变信息架构与控件排布，而不只是换色 */
+    body[data-theme] .screen {
+      grid-area: workspace;
+      width: 100%;
+      height: auto !important;
+      min-width: 0;
+      min-height: 0;
+      padding-top: 0;
+      overflow: hidden;
+    }
+    body[data-theme] .log-section { grid-area: logs; }
+    body[data-theme] .statusbar { grid-area: status; }
+
+    /* 方案 1：左侧工作台——把模式切换变成稳定的垂直工具栏 */
+    body[data-theme="classic"] .app-body {
+      display: grid;
+      grid-template-columns: 154px minmax(0, 1fr);
+      grid-template-rows: auto minmax(90px, 1fr) 28px;
+      grid-template-areas:
+        "nav workspace"
+        "nav logs"
+        "nav status";
+      gap: 9px 12px;
+      padding: 10px 12px 8px;
+    }
+    body[data-theme="classic"] .nav {
+      grid-area: nav;
+      width: 100%;
+      height: auto;
+      min-height: 0;
+      padding: 9px 8px;
+      flex-direction: column;
+      align-items: stretch;
+      border: 1px solid #d8dde2;
+      border-radius: 8px;
+      background: #f8f9fa;
+    }
+    body[data-theme="classic"] .nav-tabs {
+      width: 100%;
+      height: auto;
+      flex-direction: column;
+      gap: 5px;
+    }
+    body[data-theme="classic"] .nav-tab {
+      width: 100%;
+      min-width: 0;
+      height: 42px;
+      padding: 0 10px;
+      text-align: left;
+      border: 0;
+      border-left: 3px solid transparent;
+      border-radius: 5px;
+    }
+    body[data-theme="classic"] .nav-tab:hover { background: #eef3f8; }
+    body[data-theme="classic"] .nav-tab.active {
+      border: 0;
+      border-left: 3px solid #0d6efd;
+      background: #e8f2ff;
+    }
+    body[data-theme="classic"] .nav-actions {
+      width: 100%;
+      margin: auto 0 0;
+      padding: 0;
+      flex-direction: column;
+      gap: 7px;
+    }
+    body[data-theme="classic"] .nav-actions button {
+      width: 100%;
+      height: auto;
+      min-height: 30px;
+      white-space: normal;
+    }
+    body[data-theme="classic"] .log-caption { height: 22px; flex-basis: 22px; }
+    body[data-theme="classic"] .statusbar { height: 28px; padding: 0 4px 1px; }
+
+    /* 方案 2：双栏指挥台——操作在左、实时反馈始终固定在右 */
+    body[data-theme="modern"] .app-body {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 286px;
+      grid-template-rows: 52px minmax(0, 1fr) 30px;
+      grid-template-areas:
+        "nav nav"
+        "workspace logs"
+        "status status";
+      gap: 10px 12px;
+      padding: 10px 12px 8px;
+    }
+    body[data-theme="modern"] .nav { grid-area: nav; }
+    body[data-theme="modern"] .screen {
+      padding: 9px 10px;
+      border: 1px solid #dce6f2;
+      border-radius: 10px;
+      background: #fff;
+    }
+    body[data-theme="modern"] .log-section {
+      min-height: 0;
+      padding: 10px;
+      border: 1px solid #dce6f2;
+      border-radius: 10px;
+      background: #f4f8fc;
+    }
+    body[data-theme="modern"] .log-caption {
+      height: 28px;
+      flex-basis: 28px;
+      font-weight: 700;
+      color: #264a72;
+    }
+    body[data-theme="modern"] .log-view { padding: 10px; }
+    body[data-theme="modern"] .log-view,
+    body[data-theme="dark"] .log-view {
+      white-space: pre;
+      overflow: auto;
+      font-size: 12px;
+      line-height: 17px;
+    }
+    body[data-theme="modern"] .statusbar { height: 30px; padding: 0 5px 1px; }
+    body[data-theme="modern"] .download-grid {
+      grid-template-columns: 150px minmax(0, 1fr) 70px;
+    }
+    body[data-theme="modern"] .upload-bottom {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    body[data-theme="modern"] .upload-controls {
+      grid-template-columns: 1fr 1fr;
+      align-items: end;
+    }
+    body[data-theme="modern"] .upload-controls .upload-start { grid-column: 1 / 3; }
+    body[data-theme="modern"] .change-form {
+      grid-template-columns: 88px minmax(0, 1fr);
+      row-gap: 5px;
+    }
+    body[data-theme="modern"] .change-form .title-row,
+    body[data-theme="modern"] .change-form .title-preview { grid-column: 2; }
+    body[data-theme="modern"] .change-form > .field-label { grid-column: 1; }
+    body[data-theme="modern"] .change-form > .control { grid-column: 2; }
+    body[data-theme="modern"] .change-form > .field-label,
+    body[data-theme="modern"] .change-form > .control { grid-row: auto !important; }
+    body[data-theme="modern"] .change-form > label[for="firmware-compiler"] { margin-top: 0; }
+    body[data-theme="modern"] .change-upload { grid-template-columns: 1fr; }
+    body[data-theme="modern"] .change-action { margin-top: 5px; }
+    body[data-theme="modern"] .section-divider { margin-top: 5px; }
+    body[data-theme="modern"] .section-title { margin: 5px 0; }
+    body[data-theme="modern"] .change-drop { height: 62px; }
+    body[data-theme="modern"] .change-upload-controls {
+      grid-template-columns: 1fr 1fr;
+      grid-template-rows: 31px 34px;
+      gap: 4px;
+    }
+    body[data-theme="modern"] .change-reviewer { grid-column: 1 / 3; }
+    body[data-theme="modern"] .change-reviewer .control { height: 31px; }
+    body[data-theme="modern"] #change-upload-start { height: 34px; }
+
+    /* 方案 3：任务驾驶舱——把输入与交付拆成并排工作区 */
+    body[data-theme="compact"] .app-body {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: 48px minmax(0, 1fr) 118px 28px;
+      grid-template-areas:
+        "nav"
+        "workspace"
+        "logs"
+        "status";
+      gap: 7px;
+      padding: 8px 10px 6px;
+    }
+    body[data-theme="compact"] .nav {
+      grid-area: nav;
+      height: 48px;
+      padding: 0 4px;
+      border: 0;
+      border-bottom: 1px solid #d7dce2;
+    }
+    body[data-theme="compact"] .nav-tabs {
+      counter-reset: workflow-step;
+      gap: 4px;
+    }
+    body[data-theme="compact"] .nav-tab {
+      counter-increment: workflow-step;
+      min-width: 132px;
+      height: 39px;
+      padding: 0 12px;
+      border: 1px solid #d7dde5;
+      border-radius: 7px;
+      text-align: left;
+      background: #fff;
+    }
+    body[data-theme="compact"] .nav-tab::before {
+      content: counter(workflow-step);
+      display: inline-grid;
+      width: 20px;
+      height: 20px;
+      margin-right: 7px;
+      place-items: center;
+      border-radius: 50%;
+      background: #e9edf2;
+      color: #5f6873;
+      font-size: 11px;
+    }
+    body[data-theme="compact"] .nav-tab.active {
+      border-color: #0d6efd;
+      background: #edf5ff;
+    }
+    body[data-theme="compact"] .nav-tab.active::before { background: #0d6efd; color: #fff; }
+    body[data-theme="compact"] .nav-icon { display: none; }
+    body[data-theme="compact"] .nav-actions { margin-left: auto; padding-top: 6px; }
+    body[data-theme="compact"] .screen {
+      padding: 10px;
+      border: 1px solid #dce1e7;
+      border-radius: 8px;
+      background: #fff;
+    }
+    body[data-theme="compact"] #upload-screen.active {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 245px;
+      grid-template-rows: 1fr 48px;
+      gap: 12px;
+    }
+    body[data-theme="compact"] #upload-screen .upload-drop {
+      grid-column: 1;
+      grid-row: 1;
+      height: auto;
+    }
+    body[data-theme="compact"] #upload-screen .upload-bottom { display: contents; }
+    body[data-theme="compact"] #upload-screen .progress { grid-column: 1; grid-row: 2; }
+    body[data-theme="compact"] #upload-screen .upload-controls {
+      grid-column: 2;
+      grid-row: 1 / 3;
+      align-content: center;
+    }
+    body[data-theme="compact"] #change-screen.active {
+      display: grid;
+      grid-template-columns: minmax(0, 1.25fr) minmax(270px, .75fr);
+      grid-template-rows: 30px minmax(0, 1fr) 46px;
+      gap: 8px 14px;
+    }
+    body[data-theme="compact"] .change-form {
+      grid-column: 1;
+      grid-row: 1 / 3;
+      grid-template-columns: 84px minmax(0, 1fr);
+      align-content: start;
+    }
+    body[data-theme="compact"] .change-form .title-row,
+    body[data-theme="compact"] .change-form .title-preview { grid-column: 2; }
+    body[data-theme="compact"] .change-form > .field-label { grid-column: 1; }
+    body[data-theme="compact"] .change-form > .control { grid-column: 2; }
+    body[data-theme="compact"] .change-form > .field-label,
+    body[data-theme="compact"] .change-form > .control { grid-row: auto !important; }
+    body[data-theme="compact"] .title-row {
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+    body[data-theme="compact"] .title-row #title-content { grid-column: 1 / 3; }
+    body[data-theme="compact"] .change-action {
+      grid-column: 1;
+      grid-row: 3;
+      align-self: center;
+      margin: 0;
+    }
+    body[data-theme="compact"] .section-divider { display: none; }
+    body[data-theme="compact"] .section-title {
+      grid-column: 2;
+      grid-row: 1;
+      align-self: center;
+      margin: 0;
+    }
+    body[data-theme="compact"] .change-upload {
+      grid-column: 2;
+      grid-row: 2 / 4;
+      display: grid;
+      grid-template-columns: 1fr;
+      grid-template-rows: minmax(100px, 1fr) auto;
+    }
+    body[data-theme="compact"] .change-drop { width: 100%; height: auto; }
+    body[data-theme="compact"] .log-caption { height: 20px; flex-basis: 20px; }
+    body[data-theme="compact"] .log-view { padding: 6px 10px; }
+
+    /* 方案 4：卡片分区式——给低频用户更清楚的视觉分组和留白 */
+    body[data-theme="soft"] .app-body {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: 51px auto minmax(90px, 1fr) 30px;
+      grid-template-areas:
+        "nav"
+        "workspace"
+        "logs"
+        "status";
+      gap: 9px;
+      padding: 10px 12px 8px;
+    }
+    body[data-theme="soft"] .nav { grid-area: nav; }
+    body[data-theme="soft"] .screen {
+      padding: 14px;
+      border: 1px solid #d7e4df;
+      border-radius: 14px;
+      background: rgba(255, 255, 255, .72);
+      box-shadow: 0 5px 16px rgba(60, 92, 82, .07);
+    }
+    body[data-theme="soft"] #download-screen.active {
+      display: grid;
+      grid-template-columns: 1fr 220px;
+      gap: 16px;
+      align-items: end;
+    }
+    body[data-theme="soft"] .download-action { margin: 0; }
+    body[data-theme="soft"] .download-start { width: 100%; }
+    body[data-theme="soft"] #upload-screen.active {
+      display: grid;
+      grid-template-columns: 1.35fr .65fr;
+      gap: 16px;
+    }
+    body[data-theme="soft"] .upload-drop { height: auto; min-height: 150px; }
+    body[data-theme="soft"] .upload-bottom {
+      margin: 0;
+      grid-template-columns: 1fr;
+      align-content: center;
+    }
+    body[data-theme="soft"] #change-screen.active {
+      display: grid;
+      grid-template-columns: minmax(0, 1.45fr) minmax(290px, .75fr);
+      grid-template-rows: auto auto 1fr;
+      gap: 10px 16px;
+    }
+    body[data-theme="soft"] .change-form {
+      grid-column: 1;
+      grid-row: 1 / 3;
+      grid-template-columns: 90px minmax(0, 1fr);
+      padding: 12px;
+      border: 1px solid #dce8e4;
+      border-radius: 11px;
+      background: #fff;
+    }
+    body[data-theme="soft"] .change-form .title-row,
+    body[data-theme="soft"] .change-form .title-preview { grid-column: 2; }
+    body[data-theme="soft"] .change-form > .field-label { grid-column: 1; }
+    body[data-theme="soft"] .change-form > .control { grid-column: 2; }
+    body[data-theme="soft"] .change-form > .field-label,
+    body[data-theme="soft"] .change-form > .control { grid-row: auto !important; }
+    body[data-theme="soft"] .title-row {
+      grid-template-columns: 1fr 1fr;
+      gap: 7px;
+    }
+    body[data-theme="soft"] .title-row #title-content { grid-column: 1 / 3; }
+    body[data-theme="soft"] .change-action {
+      grid-column: 1;
+      grid-row: 3;
+      margin: 0;
+      align-self: end;
+    }
+    body[data-theme="soft"] .section-divider { display: none; }
+    body[data-theme="soft"] .section-title {
+      grid-column: 2;
+      grid-row: 1;
+      margin: 0;
+      padding: 0 4px;
+      align-self: end;
+    }
+    body[data-theme="soft"] .change-upload {
+      grid-column: 2;
+      grid-row: 2 / 4;
+      display: grid;
+      grid-template-columns: 1fr;
+      grid-template-rows: minmax(100px, 1fr) auto;
+      padding: 11px;
+      border: 1px solid #dce8e4;
+      border-radius: 11px;
+      background: #fff;
+    }
+    body[data-theme="soft"] .change-drop { height: auto; }
+    body[data-theme="soft"] .log-caption { font-weight: 700; color: #46665c; }
+
+    /* 方案 5：深色控制台——日志优先，适合频繁观察执行状态 */
+    body[data-theme="dark"] .app-body {
+      display: grid;
+      grid-template-columns: 318px minmax(0, 1fr);
+      grid-template-rows: 51px minmax(0, 1fr) 30px;
+      grid-template-areas:
+        "nav nav"
+        "logs workspace"
+        "status status";
+      gap: 10px 12px;
+      padding: 10px 12px 8px;
+    }
+    body[data-theme="dark"] .nav { grid-area: nav; }
+    body[data-theme="dark"] .screen {
+      padding: 9px 12px;
+      border: 1px solid #384659;
+      border-radius: 8px;
+      background: #202a37;
+    }
+    body[data-theme="dark"] .log-section {
+      min-height: 0;
+      padding: 10px;
+      border: 1px solid #384659;
+      border-radius: 8px;
+      background: #141b24;
+    }
+    body[data-theme="dark"] .log-caption {
+      height: 29px;
+      flex-basis: 29px;
+      color: #75b7ff;
+      font-weight: 700;
+    }
+    body[data-theme="dark"] .change-form {
+      grid-template-columns: 88px minmax(0, 1fr);
+      row-gap: 4px;
+    }
+    body[data-theme="dark"] .change-form .title-row,
+    body[data-theme="dark"] .change-form .title-preview { grid-column: 2; }
+    body[data-theme="dark"] .change-form > .field-label { grid-column: 1; }
+    body[data-theme="dark"] .change-form > .control { grid-column: 2; }
+    body[data-theme="dark"] .change-form > .field-label,
+    body[data-theme="dark"] .change-form > .control { grid-row: auto !important; }
+    body[data-theme="dark"] .title-row {
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+    body[data-theme="dark"] .title-row #title-content { grid-column: 1 / 3; }
+    body[data-theme="dark"] #change-screen .control { height: 30px; }
+    body[data-theme="dark"] .title-preview { min-height: 30px; line-height: 12px; }
+    body[data-theme="dark"] .change-action { margin-top: 4px; }
+    body[data-theme="dark"] .change-action .primary-button { height: 34px; }
+    body[data-theme="dark"] .section-divider { margin-top: 4px; }
+    body[data-theme="dark"] .section-title { margin: 4px 0; }
+    body[data-theme="dark"] .change-upload { grid-template-columns: 1fr; }
+    body[data-theme="dark"] .change-drop { height: 52px; }
+    body[data-theme="dark"] .change-upload-controls {
+      grid-template-columns: 1fr 1fr;
+      grid-template-rows: 30px 34px;
+      gap: 4px;
+    }
+    body[data-theme="dark"] .change-reviewer { grid-column: 1 / 3; }
+    body[data-theme="dark"] #change-upload-start { height: 34px; }
+    body[data-theme="dark"] .upload-bottom { grid-template-columns: 1fr; }
+    body[data-theme="dark"] .statusbar { height: 30px; padding: 0 5px 1px; }
+  </style>
+</head>
+<body data-theme="classic">
+  <aside class="theme-toolbar" aria-label="HTML 界面方案切换器">
+    <div class="theme-toolbar-copy">
+      <strong>界面方案预览</strong>
+      <small id="theme-current-name">方案 1 · 左侧工作台</small>
+    </div>
+    <div class="theme-options" role="group" aria-label="选择设计方案">
+      <button class="theme-option active" data-theme-choice="classic">1 左侧工作台</button>
+      <button class="theme-option" data-theme-choice="modern">2 双栏指挥台</button>
+      <button class="theme-option" data-theme-choice="compact">3 任务驾驶舱</button>
+      <button class="theme-option" data-theme-choice="soft">4 卡片分区式</button>
+      <button class="theme-option" data-theme-choice="dark">5 深色控制台</button>
+    </div>
+    <button class="theme-reset" id="theme-reset" title="恢复方案 1">默认</button>
+  </aside>
+
+  <div class="window" role="application" aria-label="Teambition 自动化助手界面预览">
+    <div class="titlebar">
+      <span class="app-icon">▣</span>
+      <span class="titlebar-title">Teambition 自动化助手</span>
+      <div class="window-controls" aria-hidden="true">
+        <button class="window-control" tabindex="-1">−</button>
+        <button class="window-control" tabindex="-1">□</button>
+        <button class="window-control close" tabindex="-1">×</button>
+      </div>
+    </div>
+
+    <div class="app-body">
+      <nav class="nav" aria-label="工作模式">
+        <div class="nav-tabs">
+          <button class="nav-tab active" data-screen="download-screen"><span class="nav-icon">⬇</span>下载模式</button>
+          <button class="nav-tab" data-screen="upload-screen"><span class="nav-icon">⬆</span>上传模式</button>
+          <button class="nav-tab" data-screen="change-screen"><span class="nav-icon">▣</span>软件变更流程</button>
+        </div>
+        <div class="nav-actions">
+          <button class="plain-button" id="privacy-button">数据与隐私</button>
+          <button class="plain-button login-button" id="login-button">♟ 周末好，余越</button>
+        </div>
+      </nav>
+
+      <section class="screen active" id="download-screen" aria-label="下载模式">
+        <div class="download-grid">
+          <label class="field-label" for="task-date">选择任务日期:</label>
+          <label class="field-label path-label" for="download-path">下载保存路径:</label>
+          <input class="control" id="task-date" type="date" value="2026-07-25">
+          <input class="control" id="download-path" value="D:\project\今日任务" placeholder="请选择或输入保存路径...">
+          <button class="browse-button" id="browse-button">浏览...</button>
+        </div>
+        <div class="download-action">
+          <button class="success-button download-start" id="download-start">▶ 开始自动化下载任务</button>
+        </div>
+      </section>
+
+      <section class="screen" id="upload-screen" aria-label="上传模式">
+        <div class="drop-zone upload-drop" id="upload-drop" tabindex="0">将文件夹或文件拖拽至此
+或点击下方按钮选择</div>
+        <input class="hidden-input" id="upload-file-input" type="file" multiple>
+        <div class="upload-bottom">
+          <div class="progress" aria-label="上传进度">
+            <div class="progress-fill" id="upload-progress-fill"></div>
+            <div class="progress-text" id="upload-progress-text">0%</div>
+          </div>
+          <div class="upload-controls">
+            <div class="compact-row">
+              <label for="upload-reviewer">审核人*:</label>
+              <input class="control" id="upload-reviewer" value="杜强" placeholder="必填, 如: 杜强">
+            </div>
+            <div class="compact-row">
+              <label for="actual-hours">实际工时*:</label>
+              <input class="control" id="actual-hours" placeholder="必填, 如: 2.5" inputmode="decimal">
+            </div>
+            <button class="success-button upload-start" id="upload-start">🚀 开始上传</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen" id="change-screen" aria-label="软件变更流程">
+        <div class="change-form">
+          <label class="field-label" for="change-type">任务标题 <span class="required">*</span></label>
+          <div class="title-row">
+            <select class="control" id="change-type">
+              <option>变更1</option>
+              <option>变更2</option>
+            </select>
+            <input class="control" id="project-number" value="" placeholder="51434-1.6">
+            <input class="control" id="title-content" value="" placeholder="请输入标题内容">
+          </div>
+
+          <div></div>
+          <div class="title-preview">
+            <div class="preview-caption">最终写入标题</div>
+            <div class="software-preview" id="software-preview">软件开发：—</div>
+            <div class="firmware-preview" id="firmware-preview">固件编译：—</div>
+          </div>
+
+          <label class="field-label" for="project-engineer">项目工程师 <span class="required">*</span></label>
+          <select class="control" id="project-engineer">
+            <option>刘虹谊</option><option>顾坤梅</option><option>杨晓菲</option><option>钟覃燕</option>
+          </select>
+          <label class="field-label" for="firmware-compiler">固件编译人员 <span class="required">*</span></label>
+          <select class="control" id="firmware-compiler">
+            <option>何佳薇</option><option selected>邱小娟</option>
+          </select>
+
+          <label class="field-label" for="work-hours">工时 <span class="required">*</span></label>
+          <input class="control" id="work-hours" value="0.5" placeholder="例如：0.5" inputmode="decimal">
+        </div>
+
+        <div class="change-action">
+          <button class="primary-button change-start" id="change-start">开始软件变更流程</button>
+        </div>
+
+        <hr class="section-divider">
+        <div class="section-title">上传变更文件</div>
+        <div class="change-upload">
+          <div class="drop-zone change-drop" id="change-drop" tabindex="0">将需要更新的文档逐个拖拽至此
+至少包含“SVN路径&amp;软件变更说明”</div>
+          <input class="hidden-input" id="change-file-input" type="file" multiple>
+          <div class="change-upload-controls">
+            <div class="change-reviewer">
+              <label for="change-reviewer">审核人 <span class="required">*</span></label>
+              <input class="control" id="change-reviewer" value="余越" placeholder="例如：张宝">
+            </div>
+            <button class="small-button" id="clear-change-files">清空已选文档</button>
+            <button class="success-button" id="change-upload-start">上传变更文件</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="log-section" aria-label="运行日志">
+        <div class="log-caption">运行日志:</div>
+        <div class="log-view" id="log-view">18:15:19 - INFO - 应用启动完成
+18:15:22 - INFO - 🔄 已切换至 上传模式
+18:19:36 - INFO - 🔄 已切换至 下载模式
+18:20:20 - INFO - 🔄 已切换至 软件变更流程</div>
+      </section>
+
+      <footer class="statusbar">
+        <span id="status-text">就绪</span>
+        <span class="version">TB_AutoV4.01</span>
+      </footer>
+    </div>
+  </div>
+
+  <div class="modal-layer" id="privacy-modal" role="dialog" aria-modal="true" aria-labelledby="privacy-title">
+    <div class="modal">
+      <h2 id="privacy-title">数据与隐私</h2>
+      <p>这是界面预览弹窗，不读取配置、不保存设置，也不会上报任何数据。真实隐私功能仍由原软件负责。</p>
+      <div class="modal-actions"><button class="plain-button" id="privacy-close">关闭</button></div>
+    </div>
+  </div>
+  <div class="preview-badge" id="preview-badge">HTML 预览模拟，不执行真实业务</div>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const $ = (selector) => document.querySelector(selector);
+      const $$ = (selector) => [...document.querySelectorAll(selector)];
+      const screens = $$(".screen");
+      const tabs = $$(".nav-tab");
+      const logView = $("#log-view");
+      const statusText = $("#status-text");
+      const previewBadge = $("#preview-badge");
+      let uploadTimer = null;
+      let badgeTimer = null;
+      let uploadFiles = [];
+      let changeFiles = [];
+      const themeNames = {
+        classic: "方案 1 · 左侧工作台",
+        modern: "方案 2 · 双栏指挥台",
+        compact: "方案 3 · 任务驾驶舱",
+        soft: "方案 4 · 卡片分区式",
+        dark: "方案 5 · 深色控制台"
+      };
+
+      const saveTheme = (theme) => {
+        try { localStorage.setItem("tb-ui-preview-theme", theme); } catch (_) {}
+      };
+      const readTheme = () => {
+        try { return localStorage.getItem("tb-ui-preview-theme"); } catch (_) { return null; }
+      };
+      const applyTheme = (theme, persist = true) => {
+        const selected = themeNames[theme] ? theme : "classic";
+        document.body.dataset.theme = selected;
+        $("#theme-current-name").textContent = themeNames[selected];
+        $$(".theme-option").forEach((button) => {
+          const active = button.dataset.themeChoice === selected;
+          button.classList.toggle("active", active);
+          button.setAttribute("aria-pressed", String(active));
+        });
+        if (persist) saveTheme(selected);
+      };
+
+      $$(".theme-option").forEach((button) => {
+        button.addEventListener("click", () => applyTheme(button.dataset.themeChoice));
+      });
+      $("#theme-reset").addEventListener("click", () => applyTheme("classic"));
+
+      const timeText = () => new Date().toLocaleTimeString("zh-CN", { hour12: false });
+      const addLog = (message) => {
+        logView.textContent += `\n${timeText()} - INFO - ${message}`;
+        logView.scrollTop = logView.scrollHeight;
+      };
+      const announcePreview = () => {
+        previewBadge.classList.add("show");
+        clearTimeout(badgeTimer);
+        badgeTimer = setTimeout(() => previewBadge.classList.remove("show"), 1500);
+      };
+
+      tabs.forEach((tab) => {
+        tab.addEventListener("click", () => {
+          tabs.forEach((item) => item.classList.toggle("active", item === tab));
+          screens.forEach((screen) => screen.classList.toggle("active", screen.id === tab.dataset.screen));
+          const label = tab.textContent.trim().replace(/^[⬇⬆▣]\s*/, "");
+          addLog(`🔄 已切换至 ${label}`);
+          statusText.textContent = "就绪";
+        });
+      });
+
+      $("#browse-button").addEventListener("click", () => {
+        $("#download-path").value = "D:\\project\\今日任务";
+        addLog("预览：已模拟选择下载保存路径");
+        announcePreview();
+      });
+
+      $("#download-start").addEventListener("click", (event) => {
+        const button = event.currentTarget;
+        button.disabled = true;
+        statusText.textContent = "下载任务运行中";
+        addLog("预览：开始自动化下载任务");
+        announcePreview();
+        setTimeout(() => {
+          button.disabled = false;
+          statusText.textContent = "任务完成";
+          addLog("预览：自动化下载任务完成");
+        }, 900);
+      });
+
+      const setupDropZone = (zone, input, storage, defaultText, readyPrefix) => {
+        const showFiles = (files) => {
+          storage.splice(0, storage.length, ...files);
+          if (!storage.length) {
+            zone.textContent = defaultText;
+            zone.classList.remove("ready");
+            return;
+          }
+          const names = storage.slice(-3).map((file) => `📂 ${file.name || file}`).join("\n");
+          zone.textContent = `${readyPrefix}\n${names}`;
+          zone.classList.add("ready");
+          addLog(`预览：已选择 ${storage.length} 个文件或文件夹`);
+        };
+        zone.addEventListener("click", () => input.click());
+        zone.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" || event.key === " ") input.click();
+        });
+        input.addEventListener("change", () => showFiles([...input.files]));
+        ["dragenter", "dragover"].forEach((name) => zone.addEventListener(name, (event) => {
+          event.preventDefault();
+          zone.classList.add("dragging");
+        }));
+        ["dragleave", "drop"].forEach((name) => zone.addEventListener(name, (event) => {
+          event.preventDefault();
+          zone.classList.remove("dragging");
+        }));
+        zone.addEventListener("drop", (event) => {
+          const files = [...event.dataTransfer.files];
+          showFiles(files.length ? files : [{ name: "拖入的文件（预览）" }]);
+        });
+        return showFiles;
+      };
+
+      const resetUploadDrop = setupDropZone(
+        $("#upload-drop"),
+        $("#upload-file-input"),
+        uploadFiles,
+        "将文件夹或文件拖拽至此\n或点击下方按钮选择",
+        "已就绪："
+      );
+      const resetChangeDrop = setupDropZone(
+        $("#change-drop"),
+        $("#change-file-input"),
+        changeFiles,
+        "将需要更新的文档逐个拖拽至此\n至少包含“SVN路径&软件变更说明”",
+        "已选择变更文档："
+      );
+
+      $("#upload-start").addEventListener("click", (event) => {
+        if (!uploadFiles.length) {
+          addLog("预览提示：请先选择待上传文件");
+          announcePreview();
+          return;
+        }
+        if (!$("#upload-reviewer").value.trim() || !$("#actual-hours").value.trim()) {
+          addLog("预览提示：请填写审核人和实际工时");
+          announcePreview();
+          return;
+        }
+        clearInterval(uploadTimer);
+        let progress = 0;
+        event.currentTarget.disabled = true;
+        statusText.textContent = "上传中";
+        addLog("预览：开始上传");
+        uploadTimer = setInterval(() => {
+          progress += 10;
+          $("#upload-progress-fill").style.width = `${progress}%`;
+          $("#upload-progress-text").textContent = `${progress}%`;
+          if (progress >= 100) {
+            clearInterval(uploadTimer);
+            event.currentTarget.disabled = false;
+            statusText.textContent = "上传完成";
+            addLog("预览：上传完成");
+          }
+        }, 100);
+      });
+
+      const updateTitlePreviews = () => {
+        const type = $("#change-type").value.trim();
+        const project = $("#project-number").value.trim();
+        const title = $("#title-content").value.trim();
+        if (!type || !project || !title) {
+          $("#software-preview").textContent = "软件开发：—";
+          $("#firmware-preview").textContent = "固件编译：—";
+          return;
+        }
+        const baseTitle = `${type}-${project} ${title}`;
+        $("#software-preview").textContent = `软件开发：${baseTitle}-软件开发`;
+        $("#firmware-preview").textContent = `固件编译：${baseTitle}-固件编译发行`;
+      };
+      ["#change-type", "#project-number", "#title-content"].forEach((selector) => {
+        $(selector).addEventListener("input", updateTitlePreviews);
+        $(selector).addEventListener("change", updateTitlePreviews);
+      });
+
+      $("#change-start").addEventListener("click", (event) => {
+        const required = [
+          $("#project-number"), $("#title-content"), $("#project-engineer"),
+          $("#firmware-compiler"), $("#work-hours")
+        ];
+        const empty = required.find((field) => !field.value.trim());
+        if (empty) {
+          empty.focus();
+          addLog("预览提示：请完整填写软件变更流程必填项");
+          announcePreview();
+          return;
+        }
+        event.currentTarget.disabled = true;
+        statusText.textContent = "软件变更流程运行中";
+        addLog("预览：开始软件变更流程");
+        announcePreview();
+        setTimeout(() => {
+          event.currentTarget.disabled = false;
+          statusText.textContent = "任务完成";
+          addLog("预览：软件变更流程模拟完成");
+        }, 900);
+      });
+
+      $("#clear-change-files").addEventListener("click", () => {
+        $("#change-file-input").value = "";
+        resetChangeDrop([]);
+        addLog("预览：已清空变更文档");
+      });
+
+      $("#change-upload-start").addEventListener("click", () => {
+        if (!changeFiles.length || !$("#change-reviewer").value.trim()) {
+          addLog("预览提示：请选择变更文档并填写审核人");
+          announcePreview();
+          return;
+        }
+        statusText.textContent = "变更文档上传中";
+        addLog("预览：开始上传变更文件");
+        announcePreview();
+        setTimeout(() => {
+          statusText.textContent = "上传完成";
+          addLog("预览：变更文件上传完成");
+        }, 800);
+      });
+
+      $("#login-button").addEventListener("click", (event) => {
+        const loggedIn = event.currentTarget.dataset.loggedIn !== "false";
+        if (loggedIn) {
+          event.currentTarget.textContent = "🔒 未登录（点击登录）";
+          event.currentTarget.dataset.loggedIn = "false";
+          addLog("预览：已切换为未登录状态");
+        } else {
+          event.currentTarget.textContent = "♟ 周末好，余越";
+          event.currentTarget.dataset.loggedIn = "true";
+          addLog("预览：已切换为登录状态");
+        }
+        announcePreview();
+      });
+
+      $("#privacy-button").addEventListener("click", () => $("#privacy-modal").classList.add("open"));
+      $("#privacy-close").addEventListener("click", () => $("#privacy-modal").classList.remove("open"));
+      $("#privacy-modal").addEventListener("click", (event) => {
+        if (event.target === event.currentTarget) event.currentTarget.classList.remove("open");
+      });
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") $("#privacy-modal").classList.remove("open");
+      });
+
+      $$(".window-control").forEach((button) => button.addEventListener("click", announcePreview));
+      resetUploadDrop([]);
+      resetChangeDrop([]);
+      updateTitlePreviews();
+
+      const query = new URLSearchParams(location.search);
+      const requestedTheme = query.get("theme");
+      applyTheme(requestedTheme || readTheme() || "classic", Boolean(requestedTheme));
+      const requestedScreen = query.get("screen");
+      const requestedTab = tabs.find((tab) => tab.dataset.screen === `${requestedScreen}-screen`);
+      if (requestedTab) requestedTab.click();
+    })();
+  </script>
+</body>
+</html>
