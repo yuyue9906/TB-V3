@@ -58,6 +58,9 @@ class SoftwareChangeUploadWorker(QThread):
         if label is None:
             return None
         prefix = file_name.split(label, 1)[0].rstrip("-_ ")
+        if label == "软件调试报告":
+            # 下载流程为调试报告追加三位文档修订号；它不属于项目版本。
+            prefix = re.sub(r"-\d{3}$", "", prefix)
         matches = list(cls.VERSION_PATTERN.finditer(prefix))
         if not matches:
             return None
@@ -157,6 +160,12 @@ class SoftwareChangeUploadWorker(QThread):
         )
         if re.search(
             rf"(?<!\d){re.escape(project_version)}"
+            rf"(?=-(?:{label_pattern}))",
+            normalized,
+        ) is not None:
+            return True
+        if re.search(
+            rf"(?<!\d){re.escape(project_version)}-\d{{3}}"
             rf"(?=-(?:{label_pattern}))",
             normalized,
         ) is not None:

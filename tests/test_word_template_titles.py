@@ -74,7 +74,7 @@ class WordTemplateTitleTests(unittest.TestCase):
 
             debug_path = os.path.join(
                 output_dir,
-                "51215-1.3-软件调试报告.docx",
+                "51215-1.3-000-软件调试报告.docx",
             )
             overview_path = os.path.join(
                 output_dir,
@@ -86,9 +86,48 @@ class WordTemplateTitleTests(unittest.TestCase):
                 "51215-1.3-软件调试报告",
                 read_document_xml(debug_path),
             )
+            self.assertNotIn(
+                "51215-1.3-000-软件调试报告",
+                read_document_xml(debug_path),
+            )
             overview_xml = read_document_xml(overview_path)
             self.assertIn("51215-1.3-软件概要设计", overview_xml)
             self.assertNotIn("51215-1.3-软件概要设计文档", overview_xml)
+
+    def test_temporary_package_debug_report_appends_initial_revision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source_dir = os.path.join(directory, "BMSAutoProSourceFile")
+            project_dir = os.path.join(directory, "项目1-42018-1.3-D")
+            output_dir = os.path.join(project_dir, "输出文件")
+            os.makedirs(source_dir)
+            os.makedirs(output_dir)
+
+            make_docx(
+                os.path.join(
+                    source_dir,
+                    "xxxxx-x.x-软件调试报告.docx",
+                ),
+                """
+    <w:p><w:r><w:t>xxxxx-x.x-软件调试报告</w:t></w:r></w:p>""",
+            )
+
+            self.assertTrue(
+                copy_template_files(directory, project_dir, "42018-1.3-D")
+            )
+
+            debug_path = os.path.join(
+                output_dir,
+                "42018-1.3-D-000-软件调试报告.docx",
+            )
+            self.assertTrue(os.path.isfile(debug_path))
+            self.assertIn(
+                "42018-1.3-D-软件调试报告",
+                read_document_xml(debug_path),
+            )
+            self.assertNotIn(
+                "42018-1.3-D-000-软件调试报告",
+                read_document_xml(debug_path),
+            )
 
     def test_debug_report_replaces_uppercase_placeholder_across_runs(self):
         with tempfile.TemporaryDirectory() as directory:

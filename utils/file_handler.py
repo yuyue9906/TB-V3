@@ -271,6 +271,7 @@ def copy_template_files(base_path: str, target_project_folder: str, project_vers
     2. 将 chekListV1.0 里的所有文件复制到项目文件夹里
     3. 将特定的几个根目录文件复制到项目文件夹里
     4. 将四个带有占位符的文档复制到“输出文件”文件夹中，并用 project_version 替换占位符
+       软件调试报告在项目版本号后追加固定修订号“-000”
     """
     import shutil
     
@@ -329,8 +330,13 @@ def copy_template_files(base_path: str, target_project_folder: str, project_vers
         for file_name in placeholder_files:
             src_file = os.path.join(source_dir, file_name)
             if os.path.exists(src_file):
-                # 将 "xxxxx-x.x" 替换为 project_version
-                new_file_name = file_name.replace("xxxxx-x.x", project_version)
+                # 调试报告文件名使用固定的初始修订号“-000”。
+                document_version = (
+                    f"{project_version}-000"
+                    if "软件调试报告" in file_name
+                    else project_version
+                )
+                new_file_name = file_name.replace("xxxxx-x.x", document_version)
                 dest_file = os.path.join(output_dir, new_file_name)
                 shutil.copy2(src_file, dest_file)
                 logger.info(f"已复制并重命名文件: {file_name} -> {new_file_name}")
@@ -339,12 +345,17 @@ def copy_template_files(base_path: str, target_project_folder: str, project_vers
                 if dest_file.endswith(".docx") and ("软件调试报告" in new_file_name or "软件概要设计" in new_file_name):
                     # 获取文件名（不含扩展名）
                     base_name = os.path.splitext(new_file_name)[0]
-                    # 概要设计的文件名保留“文档”，封面标题只去掉末尾“文档”。
-                    new_title = (
-                        base_name[:-2]
-                        if base_name.endswith("软件概要设计文档")
-                        else base_name
-                    )
+                    # 文档修订号只用于调试报告文件名，不写入 Word 封面标题。
+                    if base_name.endswith("-000-软件调试报告"):
+                        new_title = (
+                            base_name[:-len("-000-软件调试报告")]
+                            + "-软件调试报告"
+                        )
+                    elif base_name.endswith("软件概要设计文档"):
+                        # 概要设计文件名保留“文档”，封面标题去掉该后缀。
+                        new_title = base_name[:-2]
+                    else:
+                        new_title = base_name
                     process_word_title(dest_file, new_title)
                 # -----------------------------
             else:

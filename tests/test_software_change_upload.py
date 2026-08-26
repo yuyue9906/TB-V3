@@ -65,6 +65,18 @@ class SoftwareChangeUploadMatchingTests(unittest.TestCase):
                 ("42018", "42018-1.3-B"),
             )
 
+    def test_extracts_temporary_version_before_debug_report_revision(self):
+        file_path = os.path.join(
+            "输出文件",
+            "42018-1.3-D-000-软件调试报告.docx",
+        )
+        self.assertEqual(
+            SoftwareChangeUploadWorker._extract_project_info_from_file_name(
+                file_path
+            ),
+            ("42018", "42018-1.3-D"),
+        )
+
     def test_selected_file_version_overrides_different_parent_version(self):
         with tempfile.TemporaryDirectory() as root:
             version_dir = os.path.join(root, "项目31-52425-1.10")
@@ -177,6 +189,17 @@ class SoftwareChangeUploadMatchingTests(unittest.TestCase):
                 "51080-1.3",
             ),
             0,
+        )
+        self.assertEqual(
+            rank(
+                "42018-1.3-D-000-软件调试报告.docx",
+                os.path.join(
+                    "输出文件",
+                    "42018-1.3-D-000-软件调试报告.docx",
+                ),
+                "42018-1.3-D",
+            ),
+            2,
         )
 
     def test_picker_uses_full_title_when_visible_pdf_name_is_truncated(self):
