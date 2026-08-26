@@ -30,6 +30,8 @@ telemetry:
 software_change:
   firmware_compiler: ""
   project_engineer: ""
+  project_history: []
+  title_content_history: []
 
 upload:
   reviewer_name: ""

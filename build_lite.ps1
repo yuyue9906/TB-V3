@@ -150,32 +150,19 @@ if (Test-Path $zip_path) {
     Remove-Item -Path $zip_path -Force
 }
 
-# Older releases used their version (or the original product name) as the EXE
-# name. Their updater searches the package for that exact current EXE name.
-# Add temporary compatibility aliases only to the upgrade ZIP so those clients
-# can enter V4. The colleague-facing release folder remains clean.
-$compat_exe_names = @(
-    "TB_Auto_Assistant_Lite.exe",
-    "TBTool_V3.01-000.exe",
-    "TBTool_V3.02-000.exe",
-    "V4.00-000.exe"
-)
 $primary_exe = Join-Path $dist_path "$app_name.exe"
-$compat_exe_paths = @()
-try {
-    foreach ($compat_exe_name in $compat_exe_names) {
-        if ($compat_exe_name -ne "$app_name.exe") {
-            $compat_exe_path = Join-Path $dist_path $compat_exe_name
-            Copy-Item -LiteralPath $primary_exe -Destination $compat_exe_path -Force
-            $compat_exe_paths += $compat_exe_path
-        }
-    }
-    Compress-Archive -Path "$dist_path\*" -DestinationPath $zip_path -Force
-} finally {
-    foreach ($compat_exe_path in $compat_exe_paths) {
-        if (Test-Path -LiteralPath $compat_exe_path) {
-            Remove-Item -LiteralPath $compat_exe_path -Force
-        }
+if (!(Test-Path -LiteralPath $primary_exe)) {
+    throw "Primary executable not found: $primary_exe"
+}
+
+# The release folder and ZIP must contain only the current version executable.
+# Remove stale top-level EXE files left by older build scripts or interrupted runs.
+Get-ChildItem -LiteralPath $dist_path -File -Filter "*.exe" | ForEach-Object {
+    if ($_.Name -ne "$app_name.exe") {
+        Write-Host "Removing stale executable: $($_.Name)"
+        Remove-Item -LiteralPath $_.FullName -Force
     }
 }
+
+Compress-Archive -Path "$dist_path\*" -DestinationPath $zip_path -Force
 Write-Host "Release package created: $zip_path"

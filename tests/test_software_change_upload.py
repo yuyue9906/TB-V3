@@ -65,6 +65,57 @@ class SoftwareChangeUploadMatchingTests(unittest.TestCase):
                 ("42018", "42018-1.3-B"),
             )
 
+    def test_selected_file_version_overrides_different_parent_version(self):
+        with tempfile.TemporaryDirectory() as root:
+            version_dir = os.path.join(root, "项目31-52425-1.10")
+            output_dir = os.path.join(version_dir, "输出文件")
+            os.makedirs(output_dir)
+            file_path = os.path.join(
+                output_dir, "52425-1.1-SVN路径&软件变更说明.xlsx"
+            )
+            with open(file_path, "wb"):
+                pass
+            self.assertEqual(
+                SoftwareChangeUploadWorker.resolve_project_info([file_path]),
+                ("52425", "52425-1.1"),
+            )
+
+    def test_filename_version_wins_over_optional_file_parent_fallback(self):
+        with tempfile.TemporaryDirectory() as root:
+            version_dir = os.path.join(root, "项目31-52425-1.10")
+            output_dir = os.path.join(version_dir, "输出文件")
+            os.makedirs(output_dir)
+            svn_path = os.path.join(
+                output_dir, "52425-1.1-SVN路径&软件变更说明.xlsx"
+            )
+            review_path = os.path.join(
+                output_dir, "P16S300A-52425-1.10-000_审查报告.pdf"
+            )
+            for path in (svn_path, review_path):
+                with open(path, "wb"):
+                    pass
+            self.assertEqual(
+                SoftwareChangeUploadWorker.resolve_project_info(
+                    [svn_path, review_path]
+                ),
+                ("52425", "52425-1.1"),
+            )
+
+    def test_formal_version_candidates_append_and_remove_one_zero(self):
+        candidates = SoftwareChangeUploadWorker.version_candidates
+        self.assertEqual(
+            candidates("52425-1.1"),
+            ("52425-1.1", "52425-1.10"),
+        )
+        self.assertEqual(
+            candidates("52425-1.10"),
+            ("52425-1.10", "52425-1.1"),
+        )
+        self.assertEqual(
+            candidates("52425-1.1-A"),
+            ("52425-1.1-A",),
+        )
+
     def test_collects_only_the_documents_explicitly_selected_by_user(self):
         with tempfile.TemporaryDirectory() as root:
             output_dir = os.path.join(root, "输出文件")
@@ -106,7 +157,7 @@ class SoftwareChangeUploadMatchingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "缺少必需文档"):
                 SoftwareChangeUploadWorker.collect_change_files([path])
 
-    def test_exact_browser_filename_has_priority(self):
+    def test_document_type_and_project_version_drive_matching(self):
         local_path = os.path.join(
             "输出文件", "51080-1.3-SVN路径&软件变更说明.xlsx"
         )
@@ -180,6 +231,60 @@ class SoftwareChangeUploadMatchingTests(unittest.TestCase):
                 "51080-1.3",
             )
         )
+
+    def test_review_report_accepts_alternate_product_number(self):
+        self.assertTrue(
+            SoftwareChangeUploadWorker.document_version_matches(
+                "SST25-1080-1.30-001_审查报告.pdf",
+                "51080-1.3",
+            )
+        )
+        self.assertFalse(
+            SoftwareChangeUploadWorker.document_version_matches(
+                "SST25-1081-1.30-001_审查报告.pdf",
+                "51080-1.3",
+            )
+        )
+        self.assertFalse(
+            SoftwareChangeUploadWorker.document_version_matches(
+                "SST25-1080-1.40-001_审查报告.pdf",
+                "51080-1.3",
+            )
+        )
+
+    def test_review_report_falls_back_to_unique_document_type(self):
+        local_path = os.path.join(
+            "输出文件",
+            "SST25-1080-1.30-002_审查报告.pdf",
+        )
+        rank = SoftwareChangeUploadWorker._candidate_matches_local_file
+        self.assertEqual(
+            rank(
+                "历史编号无法推导_审查报告.pdf",
+                local_path,
+                "51080-1.3",
+            ),
+            1,
+        )
+
+    def test_review_report_type_fallback_rejects_multiple_candidates(self):
+        worker = SoftwareChangeUploadWorker([], "余越")
+        local_path = os.path.join(
+            "输出文件",
+            "SST25-1080-1.30-002_审查报告.pdf",
+        )
+        visible_items = [
+            (0, object(), "旧编号A_审查报告.pdf"),
+            (1, object(), "旧编号B_审查报告.pdf"),
+        ]
+
+        with self.assertRaisesRegex(LookupError, "多个同等匹配候选"):
+            worker._match_picker_item(
+                visible_items,
+                local_path,
+                "51080-1.3",
+                set(),
+            )
 
     def test_update_event_time_must_belong_to_current_operation(self):
         started = datetime(2026, 7, 23, 14, 39, 20)

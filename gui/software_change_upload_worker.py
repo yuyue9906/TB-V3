@@ -48,8 +48,29 @@ class SoftwareChangeUploadWorker(QThread):
         self.status_signal.emit(message)
 
     @classmethod
+    def _extract_project_info_from_file_name(cls, output_path):
+        """Prefer the version written in a selected change-document name."""
+        normalized_path = os.path.normpath(str(output_path))
+        file_name = unicodedata.normalize(
+            "NFKC", os.path.basename(normalized_path)
+        )
+        label = cls.document_label(file_name)
+        if label is None:
+            return None
+        prefix = file_name.split(label, 1)[0].rstrip("-_ ")
+        matches = list(cls.VERSION_PATTERN.finditer(prefix))
+        if not matches:
+            return None
+        version = matches[-1].group("version")
+        return version.split("-", 1)[0], version
+
+    @classmethod
     def extract_project_info(cls, output_path):
-        """Extract the exact project-version token from the parent path."""
+        """Extract project/version from the file name, then its parent path."""
+        file_info = cls._extract_project_info_from_file_name(output_path)
+        if file_info is not None:
+            return file_info
+
         normalized_path = os.path.normpath(str(output_path))
         search_root = (
             normalized_path
@@ -64,6 +85,36 @@ class SoftwareChangeUploadWorker(QThread):
             )
         version = match.group("version")
         return version.split("-", 1)[0], version
+
+    @classmethod
+    def version_candidates(cls, project_version):
+        """Return exact version first, then the .1/.10 compatibility form."""
+        normalized = unicodedata.normalize(
+            "NFKC", str(project_version or "")
+        ).strip()
+        candidates = [normalized]
+        # Temporary versions such as 1.1-A must remain exact.
+        if re.search(r"-[A-Z]$", normalized):
+            return tuple(candidates)
+
+        match = re.fullmatch(
+            r"(?P<head>\d{5}-\d+(?:\.\d+)*\.)(?P<tail>\d+)",
+            normalized,
+        )
+        if match is None:
+            return tuple(candidates)
+
+        tail = match.group("tail")
+        alternate_tail = None
+        if len(tail) == 1:
+            alternate_tail = tail + "0"
+        elif tail.endswith("0"):
+            alternate_tail = tail[:-1]
+        if alternate_tail:
+            alternate = match.group("head") + alternate_tail
+            if alternate != normalized:
+                candidates.append(alternate)
+        return tuple(candidates)
 
     @classmethod
     def version_token_matches(cls, text, project_version):
@@ -97,6 +148,19 @@ class SoftwareChangeUploadWorker(QThread):
         """Match file naming conventions without relaxing task/folder matching."""
         if cls.version_token_matches(text, project_version):
             return True
+        normalized = unicodedata.normalize("NFKC", str(text or ""))
+        # 文件名通常以“-文档类型”紧跟项目版本，例如
+        # 51080-1.3-SVN路径...。这里的 -S 不是项目版本后缀，
+        # 应按已知文档类型分隔符识别，而不是依赖完整文件名相同。
+        label_pattern = "|".join(
+            re.escape(label) for label in cls.DOCUMENT_LABELS
+        )
+        if re.search(
+            rf"(?<!\d){re.escape(project_version)}"
+            rf"(?=-(?:{label_pattern}))",
+            normalized,
+        ) is not None:
+            return True
         formal_match = re.fullmatch(
             r"(?P<project>\d{5})-(?P<major>\d+)\.(?P<minor>\d)",
             project_version,
@@ -108,11 +172,38 @@ class SoftwareChangeUploadWorker(QThread):
             f"{formal_match.group('major')}."
             f"{formal_match.group('minor')}0"
         )
-        normalized = unicodedata.normalize("NFKC", str(text or ""))
-        return re.search(
+        if re.search(
             rf"(?<!\d){re.escape(document_version)}(?!\d)",
             normalized,
-        ) is not None
+        ) is not None:
+            return True
+
+        # 审查报告可能使用 SST25-1080-1.30 这类编号：51080 的
+        # 后四位 1080 仍保留，但前缀和首位项目数字被产品编号取代。
+        # 在项目尾号一致的前提下，将网页版本 1.30 的末尾补零
+        # 规范化回界面项目版本 1.3 后再比较。
+        project_suffix = formal_match.group("project")[-4:]
+        if re.search(
+            rf"(?<!\d){re.escape(project_suffix)}(?!\d)",
+            normalized,
+        ) is None:
+            return False
+
+        expected_major = formal_match.group("major")
+        expected_minor = formal_match.group("minor").rstrip("0") or "0"
+        for version_match in re.finditer(
+            r"(?<!\d)(?P<major>\d+)\.(?P<minor>\d+)(?!\d)",
+            normalized,
+        ):
+            candidate_minor = (
+                version_match.group("minor").rstrip("0") or "0"
+            )
+            if (
+                version_match.group("major") == expected_major
+                and candidate_minor == expected_minor
+            ):
+                return True
+        return False
 
     @classmethod
     def document_label(cls, file_name):
@@ -160,7 +251,18 @@ class SoftwareChangeUploadWorker(QThread):
 
     @classmethod
     def resolve_project_info(cls, file_paths):
-        infos = {
+        # A project folder can retain a packaging-style version such as 1.10
+        # while the selected document and Teambition task use 1.1.  At least
+        # the required SVN document contains the authoritative project token,
+        # so do not mix its value with fallback values parsed from directories.
+        file_name_infos = {
+            info
+            for file_path in file_paths
+            if (
+                info := cls._extract_project_info_from_file_name(file_path)
+            ) is not None
+        }
+        infos = file_name_infos or {
             cls.extract_project_info(file_path)
             for file_path in file_paths
         }
@@ -195,22 +297,41 @@ class SoftwareChangeUploadWorker(QThread):
     ):
         page.wait_for_selector(".subject_cFkCV", state="visible", timeout=15000)
         subjects = page.locator(".subject_cFkCV")
-        matches = []
+        visible_subjects = []
         for index in range(subjects.count()):
             subject = subjects.nth(index)
             try:
                 if not subject.is_visible():
                     continue
                 title = subject.inner_text().strip()
-                if self.task_title_matches(title, project_number, project_version):
-                    matches.append((subject, title))
+                visible_subjects.append((subject, title))
             except Exception:
                 continue
 
+        matches = []
+        matched_version = project_version
+        for candidate_version in self.version_candidates(project_version):
+            matches = [
+                (subject, title)
+                for subject, title in visible_subjects
+                if self.task_title_matches(
+                    title, project_number, candidate_version
+                )
+            ]
+            if matches:
+                matched_version = candidate_version
+                break
+
         if not matches:
+            versions = "、".join(self.version_candidates(project_version))
             raise LookupError(
                 f"“我的任务”中未找到同时包含“变更”、"
-                f"“{project_version}”和“软件开发”的任务"
+                f"版本“{versions}”和“软件开发”的任务"
+            )
+        if matched_version != project_version:
+            self._log(
+                f"未找到精确版本“{project_version}”的变更任务，"
+                f"已兼容匹配“{matched_version}”"
             )
         if len(matches) > 1:
             self._log(
@@ -229,6 +350,7 @@ class SoftwareChangeUploadWorker(QThread):
             state="visible",
             timeout=15000,
         )
+        return matched_version
 
     def _open_project_file_picker(self, page):
         add_button = self._visible_exact_text(page, "从资源添加")
@@ -252,6 +374,7 @@ class SoftwareChangeUploadWorker(QThread):
         while time.monotonic() < deadline:
             names = modal.locator("span.collection-name")
             observed = []
+            visible_names = []
             for index in range(names.count()):
                 name = names.nth(index)
                 try:
@@ -259,15 +382,25 @@ class SoftwareChangeUploadWorker(QThread):
                         continue
                     text = name.inner_text().strip()
                     observed.append(text)
-                    if self.project_folder_matches(text, project_version):
-                        name.locator("..").click(force=True)
-                        self._log(f"已精确选择项目文件夹: {text}")
-                        return modal
+                    visible_names.append((name, text))
                 except Exception:
                     continue
+            for candidate_version in self.version_candidates(project_version):
+                for name, text in visible_names:
+                    if self.project_folder_matches(text, candidate_version):
+                        name.locator("..").click(force=True)
+                        if candidate_version == project_version:
+                            self._log(f"已精确选择项目文件夹: {text}")
+                        else:
+                            self._log(
+                                f"精确版本“{project_version}”的项目文件夹"
+                                f"不存在，已兼容选择: {text}"
+                            )
+                        return modal
             page.wait_for_timeout(150)
+        versions = "、".join(self.version_candidates(project_version))
         raise LookupError(
-            f"项目文件弹窗中未找到精确版本“{project_version}”。"
+            f"项目文件弹窗中未找到版本“{versions}”。"
             f"当前可见目录: {observed}"
         )
 
@@ -295,11 +428,16 @@ class SoftwareChangeUploadWorker(QThread):
         local_name = unicodedata.normalize(
             "NFKC", os.path.basename(local_path)
         ).strip()
-        if candidate == local_name:
-            return 2
-        if cls.document_label(candidate) != cls.document_label(local_name):
+        candidate_label = cls.document_label(candidate)
+        local_label = cls.document_label(local_name)
+        if candidate_label != local_label:
             return 0
         if cls.document_version_matches(candidate, project_version):
+            return 2
+        # 审查报告的网页旧版本和本地新版本文件名必然不同。若产品
+        # 编号也采用无法从项目号推导的历史格式，则只按文档类型
+        # 作为最后兜底；多个候选仍由 _match_picker_item 拒绝误选。
+        if local_label == "审查报告":
             return 1
         return 0
 
@@ -874,7 +1012,7 @@ class SoftwareChangeUploadWorker(QThread):
 
             self._log("正在打开“我的任务”并查找软件变更任务...")
             page.goto(self.TASK_HOME_URL, wait_until="domcontentloaded")
-            self._find_and_open_change_task(
+            matched_task_version = self._find_and_open_change_task(
                 page, project_number, project_version
             )
 
@@ -886,11 +1024,13 @@ class SoftwareChangeUploadWorker(QThread):
 
             self._log("正在从“项目文件”关联变更文档...")
             self._open_project_file_picker(page)
-            modal = self._click_project_folder(page, project_version)
+            modal = self._click_project_folder(
+                page, matched_task_version
+            )
             self._click_coding_folder(page, modal)
             selected_files, missing_optional = (
                 self._select_files_and_confirm(
-                    page, modal, file_paths, project_version
+                    page, modal, file_paths, matched_task_version
                 )
             )
 

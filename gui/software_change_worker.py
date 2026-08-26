@@ -19,6 +19,9 @@ class SoftwareChangeWorker(QThread):
     ELEMENT_TIMEOUT_MS = 7000
     # 项目位置弹层会异步请求项目数据，网络较慢时需要更长等待时间。
     PROJECT_PICKER_TIMEOUT_MS = 15000
+    # 页面首次显示目标值后持续轮询的最终稳定窗口。期间只要值回退，
+    # 计时就会清零；1.5 秒约可完成 15 次连续状态检查。
+    FINAL_STABILITY_SECONDS = 1.5
     FIRMWARE_COMPILER_ALTERNATES = {
         "何佳薇": "邱小娟",
         "邱小娟": "何佳薇",
@@ -639,7 +642,7 @@ class SoftwareChangeWorker(QThread):
             f"{detail}"
         )
 
-    def _wait_location_picker_ready(self, page):
+    def _wait_location_picker_ready(self, page, stable_duration_seconds=0.5):
         """等待“选择位置”弹层中的“项目”栏持续稳定可操作。"""
         selectors = [
             "[data-role='popup'] div[data-role='item']:has([class*='title_']:text-is('项目'))",
@@ -685,7 +688,7 @@ class SoftwareChangeWorker(QThread):
             elif current_signature != stable_signature:
                 stable_signature = current_signature
                 stable_since = time.monotonic()
-            elif time.monotonic() - stable_since >= 0.5:
+            elif time.monotonic() - stable_since >= stable_duration_seconds:
                 return project_row
             page.wait_for_timeout(100)
 
@@ -714,7 +717,12 @@ class SoftwareChangeWorker(QThread):
                 continue
         return None, None, None
 
-    def _wait_project_search_input_ready(self, page, timeout_ms=None):
+    def _wait_project_search_input_ready(
+        self,
+        page,
+        timeout_ms=None,
+        stable_duration_seconds=0.5,
+    ):
         """等待项目搜索框挂载完成，并保持位置稳定。"""
         timeout_ms = timeout_ms or self.PROJECT_PICKER_TIMEOUT_MS
         deadline = time.monotonic() + timeout_ms / 1000
@@ -741,7 +749,7 @@ class SoftwareChangeWorker(QThread):
             elif ready_signature != stable_signature:
                 stable_signature = ready_signature
                 stable_since = time.monotonic()
-            elif time.monotonic() - stable_since >= 0.5:
+            elif time.monotonic() - stable_since >= stable_duration_seconds:
                 return search_input
 
             page.wait_for_timeout(100)
@@ -755,7 +763,12 @@ class SoftwareChangeWorker(QThread):
         try:
             search_input, _, _ = self._visible_project_search_input(page)
             if search_input is None:
-                project_row = self._wait_location_picker_ready(page)
+                # 打开外层“选择位置”弹层时已经完成过 0.5 秒稳定性校验。
+                # 此处只重新获取当前 DOM 节点，避免对同一个项目栏重复等待。
+                project_row = self._wait_location_picker_ready(
+                    page,
+                    stable_duration_seconds=0.0,
+                )
                 trigger = None
                 try:
                     trigger = self._first_visible_within(
@@ -821,8 +834,13 @@ class SoftwareChangeWorker(QThread):
         while time.monotonic() < deadline:
             try:
                 remaining_ms = max(500, int((deadline - time.monotonic()) * 1000))
+                # _open_project_dropdown 已确认搜索框稳定；这里重新获取输入框
+                # 后立即填写。若 React 随后重建节点，下面的值保持校验仍会
+                # 重新定位并再次填写，因此无需重复等待 0.5 秒。
                 search_input = self._wait_project_search_input_ready(
-                    page, min(3000, remaining_ms)
+                    page,
+                    min(3000, remaining_ms),
+                    stable_duration_seconds=0.0,
                 )
                 fill_attempt += 1
                 # 不再先 click 再 fill，减少两次动作之间输入框被 React
@@ -1021,7 +1039,7 @@ class SoftwareChangeWorker(QThread):
         )
 
     def _verify_selected_project(self, page, expected_project_number):
-        """确认“项目”右侧连续两秒包含目标项目号，防止异步误选。"""
+        """持续确认“项目”右侧包含目标项目号，防止异步误选。"""
         row_selectors = [
             "[data-role='popup'] div[data-role='item']:has([class*='title_']:text-is('项目'))",
             ".next-overlay-wrapper.opened div[data-role='item']:has([class*='title_']:text-is('项目'))",
@@ -1062,7 +1080,10 @@ class SoftwareChangeWorker(QThread):
                         self._log(
                             f"项目右侧已显示“{last_text}”，继续观察是否被异步刷新..."
                         )
-                    elif time.monotonic() - matched_since >= 2.0:
+                    elif (
+                        time.monotonic() - matched_since
+                        >= self.FINAL_STABILITY_SECONDS
+                    ):
                         self._log(
                             f"项目选择已稳定确认，右侧包含项目号“{expected_project_number}”"
                         )
@@ -1458,7 +1479,7 @@ class SoftwareChangeWorker(QThread):
         deadline = time.monotonic() + self.ELEMENT_TIMEOUT_MS / 1000
         last_text = ""
         matched_since = None
-        stable_duration_seconds = 2.0
+        stable_duration_seconds = self.FINAL_STABILITY_SECONDS
 
         while time.monotonic() < deadline:
             try:
@@ -1598,7 +1619,7 @@ class SoftwareChangeWorker(QThread):
         raise TimeoutError(f"字段内部未找到可见元素: {' | '.join(selectors)}{detail}")
 
     def _verify_custom_field_value(self, page, field_name, expected_value):
-        """字段右侧值连续两秒保持目标内容才算成功，避免异步刷新回默认值。"""
+        """字段右侧值持续保持目标内容才算成功，避免异步刷新回默认值。"""
         field_label = "/".join(self._field_name_candidates(field_name))
         deadline = time.monotonic() + self.ELEMENT_TIMEOUT_MS / 1000
         matched_since = None
@@ -1619,7 +1640,10 @@ class SoftwareChangeWorker(QThread):
                 if expected_value in last_text:
                     if matched_since is None:
                         matched_since = time.monotonic()
-                    elif time.monotonic() - matched_since >= 2.0:
+                    elif (
+                        time.monotonic() - matched_since
+                        >= self.FINAL_STABILITY_SECONDS
+                    ):
                         self._log(
                             f"“{field_label}”已稳定确认为“{expected_value}”"
                         )
@@ -1807,9 +1831,19 @@ class SoftwareChangeWorker(QThread):
 
         raise Exception(f"未能稳定选择项目工程师“{engineer_name}”: {last_error}")
 
+    @staticmethod
+    def _extended_task_type_candidates(task_type):
+        """兼容“拓展任务种类”升级为“变更类型”后的选项名称。"""
+        compatibility_names = {
+            "软件编码&调试": ("软件任务变更", "软件编码&调试"),
+            "固件编译发行": ("固件编译任务变更", "固件编译发行"),
+        }
+        return compatibility_names.get(task_type, (task_type,))
+
     def _select_extended_task_type(self, page, task_type="软件编码&调试"):
-        """默认种类相同则跳过；不同时点击当前值并重新选择。"""
+        """优先选择新版变更类型选项，并兼容旧版拓展任务种类。"""
         field_names = ("拓展任务种类", "变更类型")
+        task_type_candidates = self._extended_task_type_candidates(task_type)
         last_error = None
         for attempt in range(1, 4):
             try:
@@ -1819,11 +1853,21 @@ class SoftwareChangeWorker(QThread):
                 )
                 value_area = value_areas.first if value_areas.count() else field
                 current_text = (value_area.text_content(timeout=1000) or "").strip()
-                if task_type in current_text:
+                selected_task_type = next(
+                    (
+                        candidate
+                        for candidate in task_type_candidates
+                        if candidate in current_text
+                    ),
+                    None,
+                )
+                if selected_task_type:
                     self._log(
-                        f"拓展任务种类默认值“{current_text}”与目标“{task_type}”一致，跳过修改"
+                        f"变更类型默认值“{current_text}”与目标“{selected_task_type}”一致，跳过修改"
                     )
-                    self._verify_custom_field_value(page, field_names, task_type)
+                    self._verify_custom_field_value(
+                        page, field_names, selected_task_type
+                    )
                     return True
 
                 if current_text and "待添加" not in current_text:
@@ -1864,18 +1908,33 @@ class SoftwareChangeWorker(QThread):
                         f"已精准点击“拓展任务种类”的“待添加”（第 {attempt}/3 次）"
                     )
 
+                option_selectors = []
+                for candidate in task_type_candidates:
+                    option_selectors.extend(
+                        (
+                            f"[data-role='popup'] [data-title='{candidate}']",
+                            f"[data-role='popup'] [class*='item_']:has([class*='choice-renderer-value']:text-is('{candidate}'))",
+                            f".next-overlay-wrapper.opened :text-is('{candidate}')",
+                        )
+                    )
                 option = self._first_visible_locator(
-                    page,
-                    [
-                        f"[data-role='popup'] [data-title='{task_type}']",
-                        f"[data-role='popup'] [class*='item_']:has([class*='choice-renderer-value']:text-is('{task_type}'))",
-                        f".next-overlay-wrapper.opened :text-is('{task_type}')",
-                    ],
-                    self.ELEMENT_TIMEOUT_MS,
+                    page, option_selectors, self.ELEMENT_TIMEOUT_MS
                 )
                 option.click(timeout=self.ELEMENT_TIMEOUT_MS)
-                self._log(f"已点击拓展任务种类: {task_type}")
-                self._verify_custom_field_value(page, field_names, task_type)
+                selected_task_type = next(
+                    (
+                        candidate
+                        for candidate in task_type_candidates
+                        if option.get_attribute("data-title") == candidate
+                        or candidate
+                        in (option.text_content(timeout=1000) or "")
+                    ),
+                    task_type_candidates[0],
+                )
+                self._log(f"已点击变更类型: {selected_task_type}")
+                self._verify_custom_field_value(
+                    page, field_names, selected_task_type
+                )
                 return True
             except Exception as exc:
                 last_error = exc
@@ -1884,7 +1943,9 @@ class SoftwareChangeWorker(QThread):
                     page.keyboard.press("Escape")
                     page.wait_for_timeout(1000)
 
-        raise Exception(f"未能稳定选择拓展任务种类“{task_type}”: {last_error}")
+        raise Exception(
+            f"未能稳定选择变更类型“{' / '.join(task_type_candidates)}”: {last_error}"
+        )
 
     def _fill_change_reason(self, page, reason):
         """填写用户在上位机界面中提供的“变更说明”。"""
@@ -1978,7 +2039,9 @@ class SoftwareChangeWorker(QThread):
         locator.click(timeout=self.ELEMENT_TIMEOUT_MS)
         locator.press("Control+A", timeout=self.ELEMENT_TIMEOUT_MS)
         locator.press("Backspace", timeout=self.ELEMENT_TIMEOUT_MS)
-        locator.type(value, delay=80, timeout=self.ELEMENT_TIMEOUT_MS)
+        # 保留逐键输入以触发 React 受控表单事件，但无需人为放慢到
+        # 每字符 80 ms；40 ms 仍是完整的 input/change/blur 事件链。
+        locator.type(value, delay=40, timeout=self.ELEMENT_TIMEOUT_MS)
         locator.press("Tab", timeout=self.ELEMENT_TIMEOUT_MS)
 
     def _visible_planned_hours_frame(self, page, timeout=None):
@@ -2668,6 +2731,7 @@ class SoftwareChangeWorker(QThread):
             )
             page = context.new_page()
             page.set_default_timeout(self.ELEMENT_TIMEOUT_MS)
+            automation_started = time.monotonic()
 
             self._log("正在打开 Teambition 项目页...")
             page.goto(self.TARGET_URL, wait_until="domcontentloaded")
@@ -2691,13 +2755,23 @@ class SoftwareChangeWorker(QThread):
             self._confirm_due_date_picker(page)
 
             self._log(f"正在选择并校验项目号: {self.project_number}")
+            project_started = time.monotonic()
             self._select_project_with_verification(page)
+            self._log(
+                f"项目选择与稳定校验完成，耗时 "
+                f"{time.monotonic() - project_started:.2f} 秒"
+            )
 
             self._log("正在检查任务类型是否包含“变更”...")
             self._ensure_change_task_type(page)
 
             self._log(f"正在选择迭代: {self.iteration_text}")
+            iteration_started = time.monotonic()
             self._select_iteration(page)
+            self._log(
+                f"迭代选择与稳定校验完成，耗时 "
+                f"{time.monotonic() - iteration_started:.2f} 秒"
+            )
 
             self._log("正在确认选择位置...")
             self._confirm_location_dialog(page)
@@ -2725,12 +2799,21 @@ class SoftwareChangeWorker(QThread):
             self._set_planned_hours(page, self.work_hours)
 
             self._log(f"正在填写实际工时: {self.work_hours} 小时，工作进展: 已完成")
+            actual_hours_started = time.monotonic()
             self._set_actual_hours(page, self.work_hours, "已完成")
+            self._log(
+                f"实际工时填写与稳定校验完成，耗时 "
+                f"{time.monotonic() - actual_hours_started:.2f} 秒"
+            )
 
             self._complete_and_create_next(page)
             self._wait_next_task_form_ready(page)
             self._fill_firmware_compilation_task(page)
             self._complete_current_task(page)
+            self._log(
+                f"两项变更任务自动填写完成，总耗时 "
+                f"{time.monotonic() - automation_started:.2f} 秒"
+            )
 
             try:
                 context.storage_state(path=auth_path)

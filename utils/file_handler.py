@@ -2,6 +2,8 @@ import os
 import re
 import zipfile
 import logging
+import html
+import tempfile
 
 logger = logging.getLogger("TB_Auto")
 
@@ -101,76 +103,166 @@ def create_project_subfolders(project_folder_path: str):
             
     return True
 
+_WORD_PARAGRAPH_PATTERN = re.compile(
+    r"<w:p\b[^>]*>.*?</w:p>",
+    re.DOTALL,
+)
+_WORD_TEXT_PATTERN = re.compile(
+    r"(<w:t\b[^>]*>)(.*?)(</w:t>)",
+    re.DOTALL,
+)
+
+
+def _replace_word_paragraph_text(xml_text, placeholders, new_title):
+    """
+    在单个 Word 段落的可见文本中替换一次标题占位符。
+
+    Word/WPS 常把一个标题拆到多个 w:t 节点中。这里保留所有段落、
+    run 和格式标签，把新标题写入命中范围的第一个文本节点，并清空
+    其余被占位符覆盖的文本，避免直接跨 XML 标签替换破坏文档结构。
+    """
+    replacement_xml = html.escape(new_title, quote=False)
+
+    for paragraph_match in _WORD_PARAGRAPH_PATTERN.finditer(xml_text):
+        paragraph_xml = paragraph_match.group(0)
+        text_matches = list(_WORD_TEXT_PATTERN.finditer(paragraph_xml))
+        if not text_matches:
+            continue
+
+        text_values = [
+            html.unescape(text_match.group(2))
+            for text_match in text_matches
+        ]
+        visible_text = "".join(text_values)
+        title_match = None
+        for placeholder in placeholders:
+            title_match = re.search(
+                re.escape(placeholder),
+                visible_text,
+                flags=re.IGNORECASE,
+            )
+            if title_match is not None:
+                break
+        if title_match is None:
+            continue
+
+        match_start, match_end = title_match.span()
+        rebuilt = []
+        last_xml_index = 0
+        visible_index = 0
+        replacement_inserted = False
+
+        for text_match, text_value in zip(text_matches, text_values):
+            node_start = visible_index
+            node_end = node_start + len(text_value)
+            visible_index = node_end
+
+            rebuilt.append(paragraph_xml[last_xml_index:text_match.start(2)])
+            if node_end <= match_start or node_start >= match_end:
+                rebuilt.append(text_match.group(2))
+            else:
+                local_start = max(0, match_start - node_start)
+                local_end = min(len(text_value), match_end - node_start)
+                prefix = text_value[:local_start]
+                suffix = text_value[local_end:]
+                node_replacement = html.escape(prefix, quote=False)
+                if not replacement_inserted:
+                    node_replacement += replacement_xml
+                    replacement_inserted = True
+                node_replacement += html.escape(suffix, quote=False)
+                rebuilt.append(node_replacement)
+            last_xml_index = text_match.end(2)
+
+        rebuilt.append(paragraph_xml[last_xml_index:])
+        new_paragraph_xml = "".join(rebuilt)
+        return (
+            xml_text[:paragraph_match.start()]
+            + new_paragraph_xml
+            + xml_text[paragraph_match.end():],
+            True,
+        )
+
+    return xml_text, False
+
+
 def process_word_title(docx_path: str, new_title: str):
     """
     预处理 Word 文档的首页标题：
-    1. 使用 zipfile 直接读取并修改底层的 XML 文件 (word/document.xml 等)
-    2. 使用正则表达式跨越 XML 标签匹配目标关键字，并替换为 new_title
-    3. 这种方式避免了 python-docx 解析第三方/不规范 docx 时的各种报错 (如 Package not found, NULL target 等)
+    1. 使用 zipfile 读取 word/document.xml，不改变其它文档部件
+    2. 大小写不敏感匹配封面标题，并兼容标题被拆成多个 w:t 文本节点
+    3. 只修改第一处指定占位标题；找不到时保持文档原样
     """
     try:
         if not zipfile.is_zipfile(docx_path):
             logger.warning(f"⚠️ 文件 {os.path.basename(docx_path)} 不是标准的 DOCX(ZIP) 格式，跳过标题预处理。")
-            return
+            return False
 
-        # 要查找并替换的占位符目标关键字
-        keywords = [
-            "xxxxx-x.x-软件调试报告",
-            "xxxxx-x.x-软件概要设计文档",
-            "xxxxx-x.x-软件概要设计"
-        ]
-        
-        # 辅助函数：构建能够跨越 XML 标签匹配关键字的正则表达式
-        def build_xml_regex(keyword):
-            escaped_chars = [re.escape(c) for c in keyword]
-            # 允许字符之间存在任意的 XML 标签或空白字符
-            return r'(?:<[^>]+>|\s)*'.join(escaped_chars)
-            
-        patterns = [re.compile(build_xml_regex(kw)) for kw in keywords]
-        
-        # XML 字符转义 (防止新标题中有特殊字符破坏 XML)
-        new_title_xml = new_title.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        if new_title.endswith("软件调试报告"):
+            placeholders = ("xxxxx-x.x-软件调试报告",)
+        elif new_title.endswith("软件概要设计"):
+            # 兼容模板封面标题带或不带“文档”二字的两个历史版本。
+            placeholders = (
+                "xxxxx-x.x-软件概要设计文档",
+                "xxxxx-x.x-软件概要设计",
+            )
+        else:
+            logger.warning(
+                f"⚠️ 新标题“{new_title}”不是受支持的调试报告或概要设计标题，跳过。"
+            )
+            return False
 
-        replace_count = 0
-        
-        # 1. 读出所有的文件到内存字典中
-        item_dict = {}
+        archive_items = []
+        replaced = False
         with zipfile.ZipFile(docx_path, 'r') as zin:
             for item in zin.infolist():
                 content = zin.read(item.filename)
-                
-                # 通常正文在 word/document.xml 中，但也可能在 header1.xml 等
-                if item.filename.startswith('word/') and item.filename.endswith('.xml'):
-                    content_str = content.decode('utf-8')
-                    original_str = content_str
-                    
-                    for pattern in patterns:
-                        # count=1 保证单个正则只替换第一处（通常是标题）
-                        content_str, count = pattern.subn(new_title_xml, content_str, count=1)
-                        replace_count += count
-                        
-                    if content_str != original_str:
-                        content = content_str.encode('utf-8')
-                        
-                item_dict[item.filename] = content
-                
-        # 2. 如果发生了替换，再写回 docx 文件
-        if replace_count > 0:
+                if item.filename == "word/document.xml":
+                    content_str = content.decode("utf-8")
+                    content_str, replaced = _replace_word_paragraph_text(
+                        content_str,
+                        placeholders,
+                        new_title,
+                    )
+                    content = content_str.encode("utf-8")
+                archive_items.append((item, content))
+
+        if replaced:
             # 确保文件可写（shutil.copy2 会保留源文件只读属性，导致写回失败）
             import stat
             current_mode = os.stat(docx_path).st_mode
             if not (current_mode & stat.S_IWRITE):
                 os.chmod(docx_path, current_mode | stat.S_IWRITE)
                 logger.info(f"已移除文件只读属性: {os.path.basename(docx_path)}")
-            with zipfile.ZipFile(docx_path, 'w', zipfile.ZIP_DEFLATED) as zout:
-                for filename, content in item_dict.items():
-                    zout.writestr(filename, content)
+
+            # 先在同目录生成完整的新 DOCX，再原子替换，避免写入中断时
+            # 把已经复制好的模板文件截断成损坏 ZIP。
+            temp_fd, temp_path = tempfile.mkstemp(
+                prefix=".title_update_",
+                suffix=".docx",
+                dir=os.path.dirname(os.path.abspath(docx_path)),
+            )
+            os.close(temp_fd)
+            try:
+                with zipfile.ZipFile(
+                    temp_path,
+                    "w",
+                    zipfile.ZIP_DEFLATED,
+                ) as zout:
+                    for item, content in archive_items:
+                        zout.writestr(item, content)
+                os.chmod(temp_path, current_mode)
+                os.replace(temp_path, docx_path)
+            finally:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
             logger.info(f"✅ 成功更新文档标题(底层XML匹配): {os.path.basename(docx_path)} -> {new_title}")
+            return True
         else:
             logger.warning(f"⚠️ 在文档 {os.path.basename(docx_path)} 底层中未找到可匹配的关键字，可能是模板占位符已被修改。")
-            
+            return False
     except Exception as e:
         logger.error(f"❌ 处理 Word 文档标题时出错 {os.path.basename(docx_path)}: {e}")
+        return False
 
 def copy_template_files(base_path: str, target_project_folder: str, project_version: str):
     """
@@ -247,8 +339,12 @@ def copy_template_files(base_path: str, target_project_folder: str, project_vers
                 if dest_file.endswith(".docx") and ("软件调试报告" in new_file_name or "软件概要设计" in new_file_name):
                     # 获取文件名（不含扩展名）
                     base_name = os.path.splitext(new_file_name)[0]
-                    # 删除“文档”二字，确保格式严格等于实际文件名且不含“文档”
-                    new_title = base_name.replace("文档", "")
+                    # 概要设计的文件名保留“文档”，封面标题只去掉末尾“文档”。
+                    new_title = (
+                        base_name[:-2]
+                        if base_name.endswith("软件概要设计文档")
+                        else base_name
+                    )
                     process_word_title(dest_file, new_title)
                 # -----------------------------
             else:

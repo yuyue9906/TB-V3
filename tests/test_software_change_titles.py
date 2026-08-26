@@ -90,6 +90,18 @@ class SoftwareChangeTitleTests(unittest.TestCase):
             any("creator-micro-app-container" in item for item in selectors)
         )
 
+    def test_software_task_type_prefers_new_change_name_with_legacy_fallback(self):
+        self.assertEqual(
+            SoftwareChangeWorker._extended_task_type_candidates("软件编码&调试"),
+            ("软件任务变更", "软件编码&调试"),
+        )
+
+    def test_firmware_task_type_prefers_new_change_name_with_legacy_fallback(self):
+        self.assertEqual(
+            SoftwareChangeWorker._extended_task_type_candidates("固件编译发行"),
+            ("固件编译任务变更", "固件编译发行"),
+        )
+
     def test_location_type_reads_only_value_and_verifies_change(self):
         worker = self.make_worker()
         type_row = Mock()

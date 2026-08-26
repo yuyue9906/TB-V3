@@ -63,13 +63,23 @@ class SoftwareChangeWidget(QWidget):
         self.change_type_input.setFixedHeight(34)
         self.change_type_input.setStyleSheet(self._combo_style())
 
-        self.project_input = self._create_input("", "51434-1.6")
+        self.project_input = self._create_history_combo(
+            settings.get("software_change.project_history", []),
+            "51434-1.6",
+        )
         self.project_input.setToolTip(
-            "请填写“5 位数字项目号-版本号”；系统使用前 5 位选择项目，完整内容匹配迭代"
+            "请填写“5 位数字项目号-版本号”；可展开选择历史记录，"
+            "系统使用前 5 位选择项目，完整内容匹配迭代"
         )
 
-        self.title_input = self._create_input("", "请输入标题内容")
-        self.title_input.setToolTip("系统会自动组合变更类型、项目号和标题内容")
+        self.title_input = self._create_history_combo(
+            settings.get("software_change.title_content_history", []),
+            "请输入标题内容",
+        )
+        self.title_input.setToolTip(
+            "可展开选择以前填写过的任务标题内容；"
+            "系统会自动组合变更类型、项目号和标题内容"
+        )
 
         title_parts.addWidget(self.change_type_input, 1)
         title_parts.addWidget(self.project_input, 1)
@@ -121,8 +131,8 @@ class SoftwareChangeWidget(QWidget):
         form.addWidget(self.work_hours_input, 3, 1)
 
         self.change_type_input.currentTextChanged.connect(self._update_title_previews)
-        self.project_input.textChanged.connect(self._update_title_previews)
-        self.title_input.textChanged.connect(self._update_title_previews)
+        self.project_input.currentTextChanged.connect(self._update_title_previews)
+        self.title_input.currentTextChanged.connect(self._update_title_previews)
         self._update_title_previews()
 
         layout.addLayout(form)
@@ -263,6 +273,74 @@ class SoftwareChangeWidget(QWidget):
         combo.lineEdit().setPalette(palette)
         return combo
 
+    @staticmethod
+    def _normalize_history(values):
+        """清理旧配置中的历史值，并保持原有先后顺序。"""
+        if isinstance(values, str):
+            values = [values]
+        if not isinstance(values, (list, tuple)):
+            return []
+
+        normalized = []
+        seen = set()
+        for raw_value in values:
+            value = str(raw_value or "").strip()
+            if not value or value in seen:
+                continue
+            normalized.append(value)
+            seen.add(value)
+        return normalized
+
+    @classmethod
+    def _history_with_latest(cls, values, latest):
+        """将最新有效值移到历史首位，重复使用时不产生重复选项。"""
+        latest = str(latest or "").strip()
+        history = cls._normalize_history(values)
+        if not latest:
+            return history
+        return [latest] + [value for value in history if value != latest]
+
+    def _create_history_combo(self, values, placeholder):
+        history = self._normalize_history(values)
+        combo = QComboBox()
+        combo.setEditable(True)
+        combo.setInsertPolicy(QComboBox.NoInsert)
+        combo.addItems(history)
+        combo.setCurrentIndex(0 if history else -1)
+        combo.setFixedHeight(34)
+        combo.lineEdit().setPlaceholderText(placeholder)
+
+        palette = combo.palette()
+        palette.setColor(QPalette.Text, QColor("#212529"))
+        palette.setColor(QPalette.ButtonText, QColor("#212529"))
+        palette.setColor(QPalette.PlaceholderText, QColor("#868e96"))
+        combo.setPalette(palette)
+        combo.lineEdit().setPalette(palette)
+        combo.setStyleSheet(self._combo_style())
+        return combo
+
+    def _save_history_value(self, config_key, combo, value):
+        """持久化历史并立即刷新下拉选项，最近使用的记录排在首位。"""
+        value = str(value or "").strip()
+        if not value:
+            return
+
+        existing = [
+            combo.itemText(index)
+            for index in range(combo.count())
+        ]
+        history = self._history_with_latest(existing, value)
+        settings.set(config_key, history)
+
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItems(history)
+            combo.setCurrentIndex(0)
+            combo.setEditText(value)
+        finally:
+            combo.blockSignals(False)
+
     def _create_hours_input(self, placeholder):
         line_edit = self._create_input("", placeholder)
         line_edit.setValidator(QDoubleValidator(0.01, 9999.99, 2, line_edit))
@@ -320,8 +398,8 @@ class SoftwareChangeWidget(QWidget):
 
     def _compose_task_title(self):
         change_type = self.change_type_input.currentText().strip()
-        project_value = self.project_input.text().strip()
-        title_content = self.title_input.text().strip()
+        project_value = self.project_input.currentText().strip()
+        title_content = self.title_input.currentText().strip()
         if not change_type or not project_value or not title_content:
             return ""
         return f"{change_type}-{project_value} {title_content}"
@@ -340,7 +418,7 @@ class SoftwareChangeWidget(QWidget):
         )
 
     def _parse_project_input(self):
-        value = self.project_input.text().strip()
+        value = self.project_input.currentText().strip()
         match = self._PROJECT_ITERATION_PATTERN.fullmatch(value)
         if match is None:
             return None
@@ -348,8 +426,8 @@ class SoftwareChangeWidget(QWidget):
 
     def start_automation(self):
         task_title = self._compose_task_title()
-        project_value = self.project_input.text().strip()
-        title_content = self.title_input.text().strip()
+        project_value = self.project_input.currentText().strip()
+        title_content = self.title_input.currentText().strip()
         project_engineer = self.project_engineer_input.currentText().strip()
         firmware_compiler = self.firmware_compiler_input.currentText().strip()
         work_hours = self.work_hours_input.text().strip()
@@ -376,7 +454,7 @@ class SoftwareChangeWidget(QWidget):
                 "项目号请按“5 位数字项目号-版本号”填写，例如 61673-1.2。",
             )
             self.project_input.setFocus()
-            self.project_input.selectAll()
+            self.project_input.lineEdit().selectAll()
             return
         project_number, iteration_text = project_values
 
@@ -392,6 +470,16 @@ class SoftwareChangeWidget(QWidget):
 
         settings.set("software_change.project_engineer", project_engineer)
         settings.set("software_change.firmware_compiler", firmware_compiler)
+        self._save_history_value(
+            "software_change.project_history",
+            self.project_input,
+            project_value,
+        )
+        self._save_history_value(
+            "software_change.title_content_history",
+            self.title_input,
+            title_content,
+        )
 
         self.start_signal.emit(
             task_title,

@@ -436,7 +436,9 @@ class TaskPage(BasePage):
             """计算文件的MD5哈希值"""
             hasher = hashlib.md5()
             with open(file_path, "rb") as f:
-                for byte_block in iter(lambda: f.read(4096), b""):
+                # 4 KB 会让大文件产生大量 Python 循环；1 MB 缓冲区不改变
+                # MD5 结果，但能显著减少本地哈希计算开销。
+                for byte_block in iter(lambda: f.read(1024 * 1024), b""):
                     hasher.update(byte_block)
             return hasher.hexdigest().upper()
 
@@ -456,8 +458,8 @@ class TaskPage(BasePage):
             # 2. 查找并点击 "从文件库选择"
             report_step(2)
             self.logger.info("步骤2: 查找点击 '从文件库选择'")
-            self.page.wait_for_timeout(1000)
             step2_btn = self.page.get_by_text("从文件库选择").nth(1)
+            step2_btn.wait_for(state="visible", timeout=10000)
             step2_btn.scroll_into_view_if_needed()
             step2_btn.click(force=True)
             
@@ -508,9 +510,8 @@ class TaskPage(BasePage):
                 # 在第二个容器内精准查找文本
                 target_node = second_container.get_by_text(target_folder_name, exact=True)
                 
-                # 滚动并强制点击
+                # 滚动后直接点击；Playwright 会等待元素可操作，无需固定停顿。
                 target_node.scroll_into_view_if_needed()
-                self.page.wait_for_timeout(500)
                 target_node.click(force=True)
                 self.logger.info(f"✅ 已点击第二个容器中的 '{target_folder_name}'")
                 
@@ -566,16 +567,19 @@ class TaskPage(BasePage):
                 confirm_btn_dialog.first.click(force=True)
                 self.logger.info(f"✅ 已点击 '确定{target_btn_text}' 按钮")
                 
-                # 4. 等待上传后的文件在 UI 中渲染出来 (参考用户 XPath 等待逻辑)
-                # 这个 XPath 比较深，我们先尝试等待它出现，作为上传完成的标志
-                self.logger.info("步骤7.5: 等待上传后的文件在 UI 中渲染...")
-                confirm_xpath = '//*[@id="detail-scrollable"]/div/div[4]/div[1]/div[11]/div[2]/div/div/div/div/div[1]/div/div/div[2]/div/bdo/bdo'
+                # 4. 上传弹窗关闭表示 Teambition 已接受本次上传。旧逻辑依赖
+                # 页面层级很深的 XPath；页面改版后会白等 15 秒再固定等待。
+                self.logger.info("步骤7.5: 等待上传确认弹窗关闭...")
                 try:
-                    self.page.wait_for_selector(f"xpath={confirm_xpath}", state="attached", timeout=15000)
-                    self.logger.info("✅ 检测到文件渲染完成，继续后续步骤")
-                except:
-                    self.logger.warning("未能在指定 XPath处检测到文件渲染，将尝试通过短暂停留兜底...")
-                    self.page.wait_for_timeout(3000)
+                    confirm_btn_dialog.first.wait_for(
+                        state="hidden",
+                        timeout=15000,
+                    )
+                    self.logger.info("✅ 上传确认弹窗已关闭，继续后续步骤")
+                except Exception:
+                    self.logger.warning(
+                        "上传确认弹窗未按预期关闭，将继续通过后续字段状态校验"
+                    )
                     
             except Exception as e:
                 self.logger.error(f"等待确认按钮或文件渲染失败: {e}")
@@ -671,13 +675,13 @@ class TaskPage(BasePage):
             # 11. 填写实际工时 (参考用户 Step 12)
             report_step(11)
             self.logger.info("步骤11: 填入详细工时记录")
+            work_hours_started = time.monotonic()
             try:
                 # 11.1 点击工时按钮
                 work_hours_btn_xpath = '//*[@id="detail-scrollable"]/div/div[5]/div/div[1]/div[2]/div'
                 work_hours_btn = self.page.locator(f"xpath={work_hours_btn_xpath}")
                 work_hours_btn.wait_for(state="visible", timeout=5000)
                 work_hours_btn.scroll_into_view_if_needed()
-                self.page.wait_for_timeout(500)
                 work_hours_btn.click(force=True)
                 self.logger.info("✅ 已点击工时按钮")
                 
@@ -718,6 +722,7 @@ class TaskPage(BasePage):
                         # 11.5 填入备注
                         remark_xpath = '/html/body/div[3]/div/div/div/div[1]/div[2]/div/form/div[1]/div[5]/textarea'
                         remark_elem = iframe_locator.locator(f"xpath={remark_xpath}")
+                        remark_elem.wait_for(state="visible", timeout=10000)
                         remark_elem.fill("已完成")
                         self.logger.info("✅ 已在 iframe 中填入备注: 已完成")
                         
@@ -726,12 +731,19 @@ class TaskPage(BasePage):
                         iframe_locator.locator(f"xpath={confirm_btn_xpath}").click()
                         self.logger.info("✅ 已点击工时确认按钮")
                         
-                        # 自动切回主文档
-                        self.page.wait_for_timeout(1000)
+                        # 等实际工时弹窗关闭；页面响应快时立即继续，网络慢时
+                        # 仍保留足够上限，避免固定等待不足或无谓空等。
+                        self.page.locator(
+                            "iframe[src*='work-time-client/add/actual']"
+                        ).first.wait_for(state="hidden", timeout=10000)
                         
             except Exception as e:
                 self.logger.warning(f"⚠️ 填写详细工时记录流程结束 (可能已填或结构有变): {e}")
                 self._take_screenshot("error_step11_work_hours")
+            finally:
+                self.logger.info(
+                    f"步骤11实际耗时: {time.monotonic() - work_hours_started:.2f} 秒"
+                )
 
             report_step(12)
             self.logger.info("✅ 上传及哈希/工时填写流程全部完成")
