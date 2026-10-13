@@ -19,6 +19,7 @@ import logging
 from pages.task_page import TaskPage
 from utils.file_handler import create_project_folder, get_existing_project_versions, open_folder_in_explorer, create_project_subfolders, wait_for_downloads_to_complete, copy_template_files, extract_chinese_name_and_rename
 from utils.doc_overview_design import modify_overview_design_doc
+from utils.requirement_snapshot import update_debug_report
 from utils.playwright_runtime import configure_packaged_browsers, launch_visible_login_browser
 
 class AutoWorker(QThread):
@@ -307,6 +308,26 @@ class AutoWorker(QThread):
                                 except Exception as e:
                                     self.logger.warning(f"⚠️ 概要设计文档自动填充失败: {e}")
                                 # -----------------------------------------
+                                # --- 将需求表截图插入软件调试报告“总体需求” ---
+                                try:
+                                    requirement_file = next(
+                                        (os.path.join(os.path.join(project_folder, "输入文件"), f)
+                                         for f in os.listdir(os.path.join(project_folder, "输入文件"))
+                                         if "需求表" in f and f.lower().endswith((".xls", ".xlsx"))),
+                                        None,
+                                    )
+                                    debug_report = next(
+                                        (os.path.join(output_dir, f) for f in os.listdir(output_dir)
+                                         if "软件调试报告" in f and f.lower().endswith(".docx")),
+                                        None,
+                                    )
+                                    if requirement_file and debug_report:
+                                        update_debug_report(requirement_file, debug_report)
+                                        self.logger.info("✅ 已将需求表截图写入调试报告总体需求章节")
+                                    else:
+                                        self.logger.warning("⚠️ 未找到需求表或软件调试报告，跳过总体需求截图")
+                                except Exception as e:
+                                    self.logger.warning(f"⚠️ 总体需求截图写入失败: {e}")
                             elif not is_success:
                                 self.logger.error("❌ 下载超时，可能部分文件未下载完成。")
                                 current_project_stat["status"] = "失败"
