@@ -1,4 +1,4 @@
-playwright
+playwright==1.61.0
 pyside6
 pyyaml
 PyMuPDF

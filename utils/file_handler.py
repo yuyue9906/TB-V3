@@ -104,16 +104,25 @@ def create_project_subfolders(project_folder_path: str):
     return True
 
 _WORD_PARAGRAPH_PATTERN = re.compile(
-    r"<w:p\b[^>]*>.*?</w:p>",
+    r"<(?:w|a):p\b[^>]*>.*?</(?:w|a):p>",
     re.DOTALL,
 )
 _WORD_TEXT_PATTERN = re.compile(
-    r"(<w:t\b[^>]*>)(.*?)(</w:t>)",
+    r"(<(?:w|a):t\b[^>]*>)(.*?)(</(?:w|a):t>)",
     re.DOTALL,
 )
 
+_DEBUG_REPORT_TITLE_PATTERN = (
+    r"xxxxx\s*[-\uFF0D\u2013]\s*x\s*[.\uFF0E]\s*x"
+    r"\s*[-\uFF0D\u2013]\s*软件调试报告"
+)
+_OVERVIEW_TITLE_PATTERN = (
+    r"xxxxx\s*[-\uFF0D\u2013]\s*x\s*[.\uFF0E]\s*x"
+    r"\s*[-\uFF0D\u2013]\s*软件概要设计(?:文档)?"
+)
 
-def _replace_word_paragraph_text(xml_text, placeholders, new_title):
+
+def _replace_word_paragraph_text(xml_text, placeholder_patterns, new_title):
     """
     在单个 Word 段落的可见文本中替换一次标题占位符。
 
@@ -135,9 +144,9 @@ def _replace_word_paragraph_text(xml_text, placeholders, new_title):
         ]
         visible_text = "".join(text_values)
         title_match = None
-        for placeholder in placeholders:
+        for placeholder_pattern in placeholder_patterns:
             title_match = re.search(
-                re.escape(placeholder),
+                placeholder_pattern,
                 visible_text,
                 flags=re.IGNORECASE,
             )
@@ -188,23 +197,22 @@ def _replace_word_paragraph_text(xml_text, placeholders, new_title):
 def process_word_title(docx_path: str, new_title: str):
     """
     预处理 Word 文档的首页标题：
-    1. 使用 zipfile 读取 word/document.xml，不改变其它文档部件
-    2. 大小写不敏感匹配封面标题，并兼容标题被拆成多个 w:t 文本节点
+    1. 使用 zipfile 读取 Word 内容 XML，不改变其它文档部件
+    2. 兼容正文、页眉/页脚、文本框和 DrawingML 中被拆分的标题
     3. 只修改第一处指定占位标题；找不到时保持文档原样
     """
     try:
         if not zipfile.is_zipfile(docx_path):
-            logger.warning(f"⚠️ 文件 {os.path.basename(docx_path)} 不是标准的 DOCX(ZIP) 格式，跳过标题预处理。")
+            logger.warning(
+                f"⚠️ 文件 {os.path.basename(docx_path)} 不是标准的 DOCX(ZIP) 格式，"
+                "可能是密码加密或企业文档保护格式，无法直接修改。"
+            )
             return False
 
         if new_title.endswith("软件调试报告"):
-            placeholders = ("xxxxx-x.x-软件调试报告",)
+            placeholder_patterns = (_DEBUG_REPORT_TITLE_PATTERN,)
         elif new_title.endswith("软件概要设计"):
-            # 兼容模板封面标题带或不带“文档”二字的两个历史版本。
-            placeholders = (
-                "xxxxx-x.x-软件概要设计文档",
-                "xxxxx-x.x-软件概要设计",
-            )
+            placeholder_patterns = (_OVERVIEW_TITLE_PATTERN,)
         else:
             logger.warning(
                 f"⚠️ 新标题“{new_title}”不是受支持的调试报告或概要设计标题，跳过。"
@@ -213,16 +221,38 @@ def process_word_title(docx_path: str, new_title: str):
 
         archive_items = []
         replaced = False
+        replaced_part = None
         with zipfile.ZipFile(docx_path, 'r') as zin:
             for item in zin.infolist():
                 content = zin.read(item.filename)
-                if item.filename == "word/document.xml":
+                part_name = item.filename.lower()
+                is_word_content_xml = (
+                    part_name == "word/document.xml"
+                    or (
+                        part_name.startswith("word/")
+                        and part_name.endswith(".xml")
+                        and any(
+                            marker in os.path.basename(part_name)
+                            for marker in (
+                                "header",
+                                "footer",
+                                "footnotes",
+                                "endnotes",
+                                "comments",
+                            )
+                        )
+                    )
+                )
+                if not replaced and is_word_content_xml:
                     content_str = content.decode("utf-8")
-                    content_str, replaced = _replace_word_paragraph_text(
+                    content_str, found = _replace_word_paragraph_text(
                         content_str,
-                        placeholders,
+                        placeholder_patterns,
                         new_title,
                     )
+                    replaced = found
+                    if found:
+                        replaced_part = item.filename
                     content = content_str.encode("utf-8")
                 archive_items.append((item, content))
 
@@ -255,14 +285,32 @@ def process_word_title(docx_path: str, new_title: str):
             finally:
                 if os.path.exists(temp_path):
                     os.remove(temp_path)
-            logger.info(f"✅ 成功更新文档标题(底层XML匹配): {os.path.basename(docx_path)} -> {new_title}")
+            logger.info(
+                f"✅ 成功更新文档标题(底层XML匹配): {os.path.basename(docx_path)} "
+                f"-> {new_title} (部件: {replaced_part})"
+            )
             return True
         else:
-            logger.warning(f"⚠️ 在文档 {os.path.basename(docx_path)} 底层中未找到可匹配的关键字，可能是模板占位符已被修改。")
+            logger.warning(
+                f"⚠️ 在文档 {os.path.basename(docx_path)} 的正文、页眉/页脚或文本框 XML 中"
+                "未找到可匹配的标题占位符，可能是模板文字已被修改。"
+            )
             return False
     except Exception as e:
         logger.error(f"❌ 处理 Word 文档标题时出错 {os.path.basename(docx_path)}: {e}")
         return False
+
+def _output_document_version(project_version: str) -> str:
+    """Format the version used by the SVN/change and debug report files.
+
+    Output naming uses a two-digit minor component and keeps a temporary-package
+    suffix directly attached (``1.2-A`` -> ``1.20A``; ``1.1`` -> ``1.10``).
+    """
+    match = re.match(r"^(?P<base>.*-\d+\.\d)(?:-(?P<suffix>[A-Za-z0-9]+))?$", project_version)
+    if not match:
+        return project_version
+    return f"{match.group('base')}0{match.group('suffix') or ''}"
+
 
 def copy_template_files(base_path: str, target_project_folder: str, project_version: str):
     """
@@ -270,7 +318,7 @@ def copy_template_files(base_path: str, target_project_folder: str, project_vers
     1. 将 chekList_协议V1.0 里的所有文件复制到项目文件夹里
     2. 将 chekListV1.0 里的所有文件复制到项目文件夹里
     3. 将特定的几个根目录文件复制到项目文件夹里
-    4. 将四个带有占位符的文档复制到“输出文件”文件夹中，并用 project_version 替换占位符
+    4. 将三个带有占位符的文档复制到“输出文件”文件夹中，并用 project_version 替换占位符
        软件调试报告在项目版本号后追加固定修订号“-000”
     """
     import shutil
@@ -318,11 +366,10 @@ def copy_template_files(base_path: str, target_project_folder: str, project_vers
             else:
                 logger.warning(f"⚠️ 找不到源文件: {src_file}")
                 
-        # 4. 复制并重命名带有占位符的四个文档到“输出文件”
+        # 4. 复制并重命名带有占位符的三个文档到“输出文件”
         output_dir = os.path.join(target_project_folder, "输出文件")
         placeholder_files = [
             "xxxxx-x.x-SVN路径&软件变更说明.xlsx",
-            "xxxxx-x.x-程序自检表.xlsx",
             "xxxxx-x.x-软件调试报告.docx",
             "xxxxx-x.x-软件概要设计文档.docx"
         ]
@@ -330,11 +377,15 @@ def copy_template_files(base_path: str, target_project_folder: str, project_vers
         for file_name in placeholder_files:
             src_file = os.path.join(source_dir, file_name)
             if os.path.exists(src_file):
-                # 调试报告文件名使用固定的初始修订号“-000”。
+                # SVN/change and debug report files use the normalized output version.
+                output_version = _output_document_version(project_version)
                 document_version = (
-                    f"{project_version}-000"
-                    if "软件调试报告" in file_name
-                    else project_version
+                    f"{output_version}-000"
+                    if (
+                        "软件调试报告" in file_name
+                        or "SVN路径" in file_name
+                    )
+                    else output_version
                 )
                 new_file_name = file_name.replace("xxxxx-x.x", document_version)
                 dest_file = os.path.join(output_dir, new_file_name)
@@ -498,7 +549,9 @@ def fill_customer_chinese_name_to_svn_table(
     """将客户中文名写入输出文件中的 SVN 路径表。"""
     chinese_name = (chinese_name or "").strip()
     output_dir = os.path.join(project_folder, "输出文件")
+    logger.info("???? SVN ????: ??=%s, ????=%r", project_folder, chinese_name)
     if not chinese_name or not os.path.isdir(output_dir):
+        logger.warning("???? SVN ????: ????????????: %s", output_dir)
         return False
 
     candidates = sorted(
@@ -523,44 +576,40 @@ def fill_customer_chinese_name_to_svn_table(
             workbook = load_workbook(workbook_path)
             target_cell = None
 
+            matches = []
             for worksheet in workbook.worksheets:
                 for row in worksheet.iter_rows():
                     for cell in row:
                         label = re.sub(r"[\s:：]", "", str(cell.value or ""))
-                        if label != "客户中文名":
-                            continue
-
-                        label_range = _find_merged_range(
-                            worksheet, cell.row, cell.column
-                        )
-                        target_column = (
-                            label_range.max_col + 1
-                            if label_range is not None
-                            else cell.column + 1
-                        )
-                        target_range = _find_merged_range(
-                            worksheet, cell.row, target_column
-                        )
-                        if target_range is not None:
-                            target_cell = worksheet.cell(
-                                row=target_range.min_row,
-                                column=target_range.min_col,
-                            )
+                        label = label.replace("(", "（").replace(")", "）")
+                        if label == "客户名称（中文简称）":
+                            priority = 0
+                        elif "中文简称" in label:
+                            priority = 1
+                        elif "客户名称" in label:
+                            priority = 2
                         else:
-                            target_cell = worksheet.cell(
-                                row=cell.row,
-                                column=target_column,
-                            )
-                        break
-                    if target_cell is not None:
-                        break
-                if target_cell is not None:
-                    break
+                            continue
+                        logger.info("SVN 字段候选: 文件=%s, 工作表=%s, 单元格=%s, 原文=%r, 优先级=%s",
+                                    os.path.basename(workbook_path), worksheet.title, cell.coordinate, cell.value, priority)
+                        matches.append((priority, worksheet, cell))
+
+            if matches:
+                priority, worksheet, cell = min(matches, key=lambda item: item[0])
+                label_range = _find_merged_range(worksheet, cell.row, cell.column)
+                target_column = label_range.max_col + 1 if label_range else cell.column + 1
+                target_range = _find_merged_range(worksheet, cell.row, target_column)
+                target_cell = worksheet.cell(
+                    row=target_range.min_row if target_range else cell.row,
+                    column=target_range.min_col if target_range else target_column,
+                )
+                logger.info("SVN 写入定位: 工作表=%s, 标签=%s, 标签合并区域=%s, 目标=%s, 目标合并区域=%s, 新值=%r",
+                            worksheet.title, cell.coordinate, label_range, target_cell.coordinate, target_range, chinese_name)
 
             if target_cell is None:
                 workbook.close()
                 logger.warning(
-                    f"⚠️ SVN 路径表中未找到“客户中文名”字段: "
+                    f"⚠️ SVN 路径表中未找到客户名称（中文简称）、中文简称或客户名称字段: "
                     f"{os.path.basename(workbook_path)}"
                 )
                 continue

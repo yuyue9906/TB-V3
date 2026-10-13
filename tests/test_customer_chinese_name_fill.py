@@ -23,7 +23,7 @@ class CustomerChineseNameFillTests(unittest.TestCase):
 
             workbook = Workbook()
             worksheet = workbook.active
-            worksheet["B4"] = "客户中文名："
+            worksheet["B4"] = "客户名称\n(中文简称)"
             worksheet.merge_cells("C4:E4")
             workbook.save(workbook_path)
             workbook.close()
@@ -38,6 +38,29 @@ class CustomerChineseNameFillTests(unittest.TestCase):
             workbook = load_workbook(workbook_path)
             self.assertEqual(workbook.active["C4"].value, "元亨")
             workbook.close()
+
+    def test_fallback_labels_and_merged_label_write_only_adjacent_cell(self):
+        for label in ("中文简称", "客户名称", "客户名称\n（中文简称）"):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as root:
+                os.makedirs(os.path.join(root, "输出文件"))
+                path = os.path.join(root, "输出文件", "SVN路径&软件变更说明.xlsx")
+                wb = Workbook()
+                ws = wb.active
+                ws.merge_cells("A6:B6")
+                ws["A6"] = label
+                ws.merge_cells("C6:E6")
+                ws["C6"] = "????"
+                ws["F6"] = "???"
+                wb.save(path)
+                wb.close()
+                with self.assertLogs("TB_Auto", level="INFO") as logs:
+                    self.assertTrue(fill_customer_chinese_name_to_svn_table(root, "????"))
+                self.assertTrue(any("目标=C6" in line for line in logs.output))
+                wb = load_workbook(path)
+                self.assertEqual(wb.active["C6"].value, "????")
+                self.assertEqual(wb.active["F6"].value, "???")
+                self.assertEqual(wb.active["A6"].value, label)
+                wb.close()
 
     def test_returns_false_when_svn_table_has_no_target_label(self):
         with tempfile.TemporaryDirectory() as project_folder:

@@ -1,11 +1,12 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 
 Write-Host "1. Starting Optimized Build (Lite Version)..."
 $python = "python"
 $pipIndexUrl = "https://pypi.tuna.tsinghua.edu.cn/simple"
 $pipTrustedHost = "pypi.tuna.tsinghua.edu.cn"
 $playwrightDownloadHost = "https://npmmirror.com/mirrors/playwright"
-$app_version = "TB_AutoV4.01"
+$playwrightVersion = "1.61.0"
+$app_version = "TB_AutoV4.02"
 if (Test-Path "config\config.example.yaml") {
     $cfg_raw = Get-Content "config\config.example.yaml" -Raw -Encoding UTF8
     if ($cfg_raw -match "(?m)^\s*version\s*:\s*(.+)$") {
@@ -14,7 +15,7 @@ if (Test-Path "config\config.example.yaml") {
 }
 $app_name = ($app_version -replace "[^A-Za-z0-9._-]", "_")
 if (!$app_name) {
-    $app_name = "TB_AutoV4.01"
+    $app_name = "TB_AutoV4.02"
 }
 
 function Invoke-CheckedCommand {
@@ -49,7 +50,7 @@ function Test-PythonModule {
 
 Write-Host "0. Checking and installing Python build dependencies from mirror..."
 Invoke-CheckedCommand `
-    -Command { & $python -m pip install -i $pipIndexUrl --trusted-host $pipTrustedHost PyInstaller -r requirements.txt } `
+    -Command { & $python -m pip install -i $pipIndexUrl --trusted-host $pipTrustedHost PyInstaller "playwright==$playwrightVersion" -r requirements.txt } `
     -ErrorMessage "Failed to install Python dependencies from mirror."
 
 $pyinstaller_args = @(
@@ -166,3 +167,4 @@ Get-ChildItem -LiteralPath $dist_path -File -Filter "*.exe" | ForEach-Object {
 
 Compress-Archive -Path "$dist_path\*" -DestinationPath $zip_path -Force
 Write-Host "Release package created: $zip_path"
+

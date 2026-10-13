@@ -1,5 +1,5 @@
-app:
-  version: TB_AutoV4.01
+﻿app:
+  version: TB_AutoV4.02
 
 paths:
   download_dir: ""
@@ -38,3 +38,4 @@ upload:
 
 user:
   name: null
+

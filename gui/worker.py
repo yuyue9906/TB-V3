@@ -19,6 +19,7 @@ import logging
 from pages.task_page import TaskPage
 from utils.file_handler import create_project_folder, get_existing_project_versions, open_folder_in_explorer, create_project_subfolders, wait_for_downloads_to_complete, copy_template_files, extract_chinese_name_and_rename
 from utils.doc_overview_design import modify_overview_design_doc
+from utils.playwright_runtime import configure_packaged_browsers, launch_visible_login_browser
 
 class AutoWorker(QThread):
     # 定义信号：用于更新 UI
@@ -66,6 +67,7 @@ class AutoWorker(QThread):
         playwright = None
         context = None
         try:
+            configure_packaged_browsers()
             playwright = sync_playwright().start()
             
             # 1. 状态管理：尝试加载 Cookie
@@ -80,7 +82,7 @@ class AutoWorker(QThread):
                 # launch_persistent_context 用于加载 storage_state
                 
                 # 配置浏览器默认下载路径，这需要设置 accept_downloads=True
-                browser = playwright.chromium.launch(headless=False)
+                browser = launch_visible_login_browser(playwright, self.logger)
                 context = browser.new_context(
                     storage_state=auth_path, 
                     viewport={"width": 1920, "height": 1080},

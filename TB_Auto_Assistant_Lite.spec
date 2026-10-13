@@ -1,4 +1,4 @@
-# -*- mode: python ; coding: utf-8 -*-
+﻿# -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_data_files
 from PyInstaller.utils.hooks import collect_submodules
 
@@ -32,7 +32,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='TB_AutoV4.01',
+    name='TB_AutoV4.02',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -52,5 +52,6 @@ coll = COLLECT(
     strip=False,
     upx=True,
     upx_exclude=[],
-    name='TB_AutoV4.01',
+    name='TB_AutoV4.02',
 )
+

@@ -1,5 +1,6 @@
 ﻿
 
+
 """
 文件功能概述：项目的主入口与图形用户界面 (GUI) 控制中心
 详细简介：
@@ -15,6 +16,13 @@ import os
 import time
 import threading
 import yaml
+from utils.playwright_runtime import (
+    configure_packaged_browsers,
+    launch_visible_login_browser,
+)
+
+configure_packaged_browsers()
+
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                                QHBoxLayout, QPushButton, QTextEdit, QLabel, QProgressBar,
                                QDialog, QFrame, QScrollArea, QSizePolicy,
@@ -271,7 +279,7 @@ class LoginWorker(QThread):
     def run(self):
         try:
             with sync_playwright() as p:
-                browser = p.chromium.launch(headless=False) # 登录必须有头
+                browser = launch_visible_login_browser(p, logger)
                 context = browser.new_context()
                 page = context.new_page()
                 
