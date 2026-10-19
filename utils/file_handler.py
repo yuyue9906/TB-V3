@@ -542,6 +542,66 @@ def _find_merged_range(worksheet, row: int, column: int):
     return None
 
 
+def _patch_xlsx_cell_value(workbook_path: str, worksheet_title: str, coordinate: str, value: str) -> None:
+    """Patch one XLSX cell without openpyxl's destructive package rewrite."""
+    import tempfile
+    import xml.etree.ElementTree as ET
+
+    ns_main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    ns_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    ET.register_namespace("", ns_main)
+    ET.register_namespace("r", ns_rel)
+
+    with zipfile.ZipFile(workbook_path, "r") as zin:
+        workbook_xml = ET.fromstring(zin.read("xl/workbook.xml"))
+        rels_xml = ET.fromstring(zin.read("xl/_rels/workbook.xml.rels"))
+        rel_target = None
+        for sheet in workbook_xml.findall(f"{{{ns_main}}}sheets/{{{ns_main}}}sheet"):
+            if sheet.get("name") == worksheet_title:
+                rel_id = sheet.get(f"{{{ns_rel}}}id")
+                for rel in rels_xml:
+                    if rel.get("Id") == rel_id:
+                        rel_target = rel.get("Target")
+                        break
+                break
+        if not rel_target:
+            raise ValueError(f"worksheet not found: {worksheet_title}")
+        rel_target = rel_target.lstrip("/")
+        sheet_name = rel_target if rel_target.startswith("xl/") else "xl/" + rel_target
+        sheet_xml = ET.fromstring(zin.read(sheet_name))
+        cell = sheet_xml.find(f".//{{{ns_main}}}c[@r='{coordinate}']")
+        if cell is None:
+            row_number = re.search(r"\d+$", coordinate).group(0)
+            row = sheet_xml.find(f".//{{{ns_main}}}row[@r='{row_number}']")
+            if row is None:
+                raise ValueError(f"row not found: {row_number}")
+            cell = ET.SubElement(row, f"{{{ns_main}}}c", {"r": coordinate})
+        for child in list(cell):
+            if child.tag in (f"{{{ns_main}}}v", f"{{{ns_main}}}is"):
+                cell.remove(child)
+        cell.set("t", "inlineStr")
+        inline = ET.SubElement(cell, f"{{{ns_main}}}is")
+        text = ET.SubElement(inline, f"{{{ns_main}}}t")
+        text.text = value
+        fd, temp_path = tempfile.mkstemp(prefix=".xlsx_patch_", suffix=".xlsx", dir=os.path.dirname(workbook_path))
+        os.close(fd)
+        try:
+            with zipfile.ZipFile(temp_path, "w") as zout:
+                for item in zin.infolist():
+                    data = ET.tostring(sheet_xml, encoding="utf-8", xml_declaration=True) if item.filename == sheet_name else zin.read(item.filename)
+                    zout.writestr(item, data)
+            zin.close()
+            import stat
+            mode = os.stat(workbook_path).st_mode
+            if not (mode & stat.S_IWRITE):
+                os.chmod(workbook_path, mode | stat.S_IWRITE)
+            os.remove(workbook_path)
+            os.replace(temp_path, workbook_path)
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+
+
 def fill_customer_chinese_name_to_svn_table(
     project_folder: str,
     chinese_name: str,
@@ -614,9 +674,15 @@ def fill_customer_chinese_name_to_svn_table(
                 )
                 continue
 
-            target_cell.value = chinese_name
-            workbook.save(workbook_path)
+            # Do not call openpyxl.save() here.  The SVN template contains
+            # form-control checkboxes ("烧录"/"升级") in its XLSX package;
+            # openpyxl rewrites the package and drops those controls.  Use
+            # openpyxl only for locating the cell, then patch the worksheet
+            # XML in place while preserving every other ZIP part.
+            target_coordinate = target_cell.coordinate
+            worksheet_title = worksheet.title
             workbook.close()
+            _patch_xlsx_cell_value(workbook_path, worksheet_title, target_coordinate, chinese_name)
             logger.info(
                 f"✅ 已填写 SVN 路径表客户中文名: "
                 f"{os.path.basename(workbook_path)} -> {chinese_name}"
