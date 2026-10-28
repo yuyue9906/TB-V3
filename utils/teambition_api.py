@@ -1,12 +1,12 @@
 """Authenticated Teambition API calls used by the automatic download flow.
 
-The browser page is used as a same-origin fetch context so its existing
-Playwright storage state and session cookies remain in force. No UI controls
-are clicked by this module.
+Requests use Playwright's BrowserContext request client, which shares the
+browser context's cookies without depending on page-origin CORS behavior. No
+UI controls are clicked by this module.
 """
 
 from datetime import date
-from urllib.parse import quote, urlencode, urljoin
+from urllib.parse import quote, urljoin, urlsplit
 import os
 import re
 import unicodedata
@@ -17,6 +17,7 @@ TASK_HOME_URL = (
     "https://www.teambition.com/organization/"
     "6332aedbf2f7a37b02722d7c/task/my"
 )
+TENANT_ID = urlsplit(TASK_HOME_URL).path.split("/")[2]
 MY_TASK_VIEW_ID = "670dd5ec5d2dbdbeef24e539"
 TASK_QUERY_PATH = "/my/api/tasks/query"
 READ_ONLY_POST_PATHS = {TASK_QUERY_PATH, "/my/api/groups/query"}
@@ -36,50 +37,74 @@ class TeambitionApi:
 
     def _request(self, method, path, params=None, payload=None, allow_empty=False):
         url = BASE_URL + path
-        if params:
-            url += "?" + urlencode(params)
+        headers = {
+            "accept": "application/json",
+            "origin": BASE_URL,
+            "referer": TASK_HOME_URL,
+            "x-tenant-id": TENANT_ID,
+        }
+        if payload is not None:
+            headers["content-type"] = "application/json"
 
-        result = self.page.evaluate(
-            """async ({url, method, payload}) => {
-                const options = { method, credentials: 'include' };
-                if (payload !== null) {
-                    options.headers = { 'content-type': 'application/json' };
-                    options.body = JSON.stringify(payload);
-                }
-                const response = await fetch(url, options);
-                const contentType = response.headers.get('content-type') || '';
-                const isJson = contentType.toLowerCase().includes('json');
-                let data = null;
-                if (isJson) {
-                    try { data = await response.json(); } catch (_) { data = null; }
-                }
-                return { status: response.status, ok: response.ok, isJson, data };
-            }""",
-            {"url": url, "method": method, "payload": payload},
-        )
+        response = None
+        try:
+            response = self.page.context.request.fetch(
+                url,
+                method=method,
+                params=params,
+                data=payload,
+                headers=headers,
+                timeout=60000,
+            )
+            status = response.status
+            final_host = urlsplit(response.url).hostname
+            content_type = response.headers.get("content-type", "").lower()
+            is_json = "json" in content_type
+            try:
+                data = response.json() if is_json else None
+            except Exception:
+                data = None
+        except Exception as exc:
+            raise TeambitionApiError(
+                f"Teambition 接口请求失败：{method} {path}（{type(exc).__name__}）。"
+            ) from None
+        finally:
+            if response is not None:
+                response.dispose()
 
-        status = result.get("status")
-        data = result.get("data")
         application_code = (
             str(data.get("code", "")).upper()
             if isinstance(data, dict)
             else ""
         )
-        if status in (401, 403) or application_code in {
-            "401", "403", "UNAUTHORIZED", "NO_LOGIN"
-        }:
+        if (
+            status in (401, 403)
+            or final_host != urlsplit(BASE_URL).hostname
+            or application_code in {
+                "401",
+                "403",
+                "UNAUTHORIZED",
+                "NO_LOGIN",
+            }
+        ):
             raise TeambitionAuthenticationError(
                 f"Teambition 登录状态无效或接口未返回 JSON（HTTP {status}）。"
             )
-        if not result.get("ok"):
+        if not 200 <= status < 300:
             raise TeambitionApiError(
                 f"Teambition 接口请求失败：{method} {path}（HTTP {status}）。"
             )
-        if not result.get("isJson"):
+        if not is_json:
             if allow_empty:
                 return None
             raise TeambitionAuthenticationError(
                 f"Teambition 登录状态无效或接口未返回 JSON（HTTP {status}）。"
+            )
+        if isinstance(data, dict) and data.get("code") not in (None, 200, "200", 0, "0"):
+            message = str(data.get("message") or data.get("msg") or "").strip()
+            detail = f"，{message[:160]}" if message else ""
+            raise TeambitionApiError(
+                f"Teambition 接口返回业务错误（code={data.get('code')}{detail}）。"
             )
         return data
 
@@ -111,8 +136,18 @@ class TeambitionApi:
             response = self._request("POST", TASK_QUERY_PATH, payload=body)
             data = response.get("data") if isinstance(response, dict) else None
             if not isinstance(data, dict) or not isinstance(data.get("result"), list):
+                response_keys = (
+                    ",".join(sorted(response.keys()))
+                    if isinstance(response, dict)
+                    else type(response).__name__
+                )
+                data_shape = (
+                    f"data字段={type(data).__name__}"
+                    if not isinstance(data, dict)
+                    else f"data字段={','.join(sorted(data.keys()))}; result字段={type(data.get('result')).__name__}"
+                )
                 raise TeambitionApiError(
-                    "Teambition 任务查询响应格式不符合预期。"
+                    f"Teambition 任务查询响应格式不符合预期（响应字段={response_keys}; {data_shape}）。"
                 )
             tasks.extend(data["result"])
             token = data.get("nextPageToken")
