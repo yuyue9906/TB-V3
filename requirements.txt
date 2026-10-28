@@ -7,3 +7,4 @@ pypinyin
 xlrd
 pywin32
 openpyxl
+python-docx
